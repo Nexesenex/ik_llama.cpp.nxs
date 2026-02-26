@@ -227,11 +227,17 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     cudaError_t err;
+#if defined(GGML_CUDA_ENABLE_UNIFIED_MEMORY)
+    // -DLLAMA_CUDA_ENABLE_UNIFIED_MEMORY=ON: default to cudaMallocManaged so a
+    // full offload does not OOM; the env var still opts in on stock builds.
+    err = cudaMallocManaged(ptr, size);
+#else
     if (getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr) {
         err = cudaMallocManaged(ptr, size);
     } else {
         err = cudaMalloc(ptr, size);
     }
+#endif
     return err;
 #else
     cudaError_t err = cudaMalloc(ptr, size);
