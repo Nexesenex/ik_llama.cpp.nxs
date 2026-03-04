@@ -238,7 +238,13 @@ struct MulMat {
                 if (gate_b) {
                     auto b = gate_b + ix;
                     auto x = this_info.dst_row(ky);
-                    for (int j = 0; j < this_nrc_x; ++j) x[j] += b[j];
+                    int j = 0;
+#if defined(__AVX2__)
+                    for (; j + 7 < this_nrc_x; j += 8) {
+                        _mm256_storeu_ps(x + j, _mm256_add_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(b + j)));
+                    }
+#endif
+                    for (; j < this_nrc_x; ++j) x[j] += b[j];
                 }
                 if (op == GGML_UNARY_OP_SITU_GLU) {
                     situ(this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep, situ_beta);
@@ -246,7 +252,15 @@ struct MulMat {
                     activate(op, this_nrc_x, this_info.dst_row(ky), tmp + ky*xstep);
                 }
                 if (op != GGML_UNARY_OP_SITU_GLU && limit > 1e-6f) {
-                    for (int j = 0; j < this_nrc_x; ++j) tmp[ky*xstep + j] = std::min(tmp[ky*xstep + j], limit);
+                    int j = 0;
+                    auto pt = tmp + ky*xstep;
+#if defined(__AVX2__)
+                    auto vlimit = _mm256_set1_ps(limit);
+                    for (; j + 7 < this_nrc_x; j += 8) {
+                        _mm256_storeu_ps(pt + j, _mm256_min_ps(_mm256_loadu_ps(pt + j), vlimit));
+                    }
+#endif
+                    for (; j < this_nrc_x; ++j) pt[j] = std::min(pt[j], limit);
                 }
             }
             func(n, (const void *)((const char *)vx_up + ix*bx), bx, with_aec(this_info, aec_up, ix), this_nrc_x);
@@ -254,7 +268,13 @@ struct MulMat {
                 auto result = this_info.dst_row(ky);
                 if (up_b) {
                     auto b = up_b + ix;
-                    for (int j = 0; j < this_nrc_x; ++j) result[j] += b[j];
+                    int j = 0;
+#if defined(__AVX2__)
+                    for (; j + 7 < this_nrc_x; j += 8) {
+                        _mm256_storeu_ps(result + j, _mm256_add_ps(_mm256_loadu_ps(result + j), _mm256_loadu_ps(b + j)));
+                    }
+#endif
+                    for (; j < this_nrc_x; ++j) result[j] += b[j];
                 }
                 if (op == GGML_UNARY_OP_SITU_GLU) {
                     if (situ_beta_linear > 0.0f) {
@@ -263,9 +283,29 @@ struct MulMat {
                 } else if (op == GGML_UNARY_OP_SWIGLU_OAI) {
                     clamp_oai(this_nrc_x, result);
                 } else if (limit > 1e-6f) {
-                    for (int j = 0; j < this_nrc_x; ++j) result[j] = std::max(-limit, std::min(limit, result[j]));
+                    int j = 0;
+#if defined(__AVX2__)
+                    auto vlimit = _mm256_set1_ps(limit);
+                    auto vneg_limit = _mm256_set1_ps(-limit);
+                    for (; j + 7 < this_nrc_x; j += 8) {
+                        auto v = _mm256_loadu_ps(result + j);
+                        v = _mm256_min_ps(v, vlimit);
+                        v = _mm256_max_ps(v, vneg_limit);
+                        _mm256_storeu_ps(result + j, v);
+                    }
+#endif
+                    for (; j < this_nrc_x; ++j) result[j] = std::max(-limit, std::min(limit, result[j]));
                 }
-                for (int j = 0; j < this_nrc_x; ++j) result[j] *= tmp[ky*xstep + j];
+                {
+                    auto pt = tmp + ky*xstep;
+                    int j = 0;
+#if defined(__AVX2__)
+                    for (; j + 7 < this_nrc_x; j += 8) {
+                        _mm256_storeu_ps(result + j, _mm256_mul_ps(_mm256_loadu_ps(result + j), _mm256_loadu_ps(pt + j)));
+                    }
+#endif
+                    for (; j < this_nrc_x; ++j) result[j] *= pt[j];
+                }
             }
         };
         if (func16 && nrc_y >= 16) {
@@ -1608,39 +1648,40 @@ constexpr float k_swiglu_oai_alpha = 1.702f;
 constexpr float k_swiglu_oai_limit = 7.f;
 
 void MulMat::swiglu_oai(int n, const float * x, float * y) {
-//    int i = 0;
-//#if defined __AVX512F__ && defined __AVX512DQ__
-//    {
-//        auto max = _mm512_set1_ps(k_swiglu_oai_limit);
-//        auto alpha = _mm512_set1_ps(-k_swiglu_oai_alpha);
-//        for (; i + 15 < n; i += 16) {
-//            auto xc = v_clamp_max(_mm512_loadu_ps(x + i), max);
-//            _mm512_storeu_ps(y + i, v_silu_oai(xc, alpha));
-//        }
-//    }
-//#endif
-//#if defined __AVX2__ && defined __FMA__
-//    if (i + 7 < n) {
-//        auto max = _mm256_set1_ps(k_swiglu_oai_limit);
-//        auto alpha = _mm256_set1_ps(-k_swiglu_oai_alpha);
-//        for (; i + 7 < n; i += 8) {
-//            auto xc = v_clamp_max(_mm256_loadu_ps(x + i), max);
-//            _mm256_storeu_ps(y + i, v_silu_oai(xc, alpha));
-//        }
-//    }
-//#endif
-//    for (; i < n; ++i) {
-//        auto xi = std::min(x[i], k_swiglu_oai_limit);
-//        y[i] = xi / (1.0f + expf(-xi * k_swiglu_oai_alpha));
-//    }
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined __AVX2__ && defined __FMA__
+    if (i + 7 < n) {
+        auto max = _mm256_set1_ps(k_swiglu_oai_limit);
+        auto alpha = _mm256_set1_ps(-k_swiglu_oai_alpha);
+        for (; i + 7 < n; i += 8) {
+            auto xc = v_clamp_max(_mm256_loadu_ps(x + i), max);
+            _mm256_storeu_ps(y + i, v_silu_oai(xc, alpha));
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         auto xi = std::min(x[i], k_swiglu_oai_limit);
         y[i] = xi / (1.0f + expf(-xi * k_swiglu_oai_alpha));
     }
 }
 
 void MulMat::clamp_oai(int n, float * x) {
-    for (int i = 0; i < n; ++i) x[i] = 1.f + std::max(std::min(x[i], k_swiglu_oai_limit), -k_swiglu_oai_limit);
+    int i = 0;
+#if defined __AVX2__ && defined __FMA__
+    if (i + 7 < n) {
+        auto limit = _mm256_set1_ps(k_swiglu_oai_limit);
+        auto neg_limit = _mm256_set1_ps(-k_swiglu_oai_limit);
+        auto one = _mm256_set1_ps(1.f);
+        for (; i + 7 < n; i += 8) {
+            auto xi = _mm256_loadu_ps(x + i);
+            auto upper_clamped = v_clamp_max(xi, limit);
+            auto mask = _mm256_cmp_ps(xi, neg_limit, _CMP_LT_OQ);
+            auto both_clamped = _mm256_blendv_ps(upper_clamped, neg_limit, mask);
+            _mm256_storeu_ps(x + i, _mm256_add_ps(one, both_clamped));
+        }
+    }
+#endif
+    for (; i < n; ++i) x[i] = 1.f + std::max(std::min(x[i], k_swiglu_oai_limit), -k_swiglu_oai_limit);
 }
 
 #if defined(__ARM_NEON) && defined(__aarch64__)
@@ -1717,37 +1758,6 @@ void MulMat::gelu(int n, const float * x, float * y) {
     IQK_ACT_VEC(v_gelu(v, c1, c2))
 }
 
-//void MulMat::swiglu_oai(int n, const float * x, float * y) {
-//    int i = 0;
-//#if defined __AVX512F__ && defined __AVX512DQ__
-//    {
-//        auto limit = _mm512_set1_ps(k_swiglu_oai_limit);
-//        auto alpha = _mm512_set1_ps(k_swiglu_oai_alpha);
-//        for (; i + 15 < n; i += 16) {
-//            auto xi = _mm512_loadu_ps(x + i);
-//            auto mask = _mm512_cmp
-//
-//        }
-//        __m512 c1 = _mm512_set1_ps(GELU_COEF_A);
-//        __m512 c2 = _mm512_set1_ps(2.f*SQRT_2_OVER_PI);
-//        for (; i + 15 < n; i += 16) _mm512_storeu_ps(y + i, v_gelu(_mm512_loadu_ps(x + i), c1, c2));
-//    }
-//#endif
-//#if defined __AVX2__ && defined __FMA__
-//    if (i + 7 < n) {
-//        __m256 c1 = _mm256_set1_ps(GELU_COEF_A);
-//        __m256 c2 = _mm256_set1_ps(2.f*SQRT_2_OVER_PI);
-//        for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, v_gelu(_mm256_loadu_ps(x + i), c1, c2));
-//
-//    }
-//#endif
-//    for (; i < n; ++i) {
-//        auto xi = std::min(x[i], k_swiglu_oai_limit);
-//        y[i] = xi / (1.0f + expf(-xi * k_swiglu_oai_alpha));
-//    }
-//}
-
-
 void MulMat::silu(int n, const float * x, float * y) {
     int i = 0;
     IQK_ACT_VEC(v_silu(v))
@@ -1768,7 +1778,16 @@ void MulMat::situ_up(int n, const float * x, float * y, float beta) {
 #undef IQK_ACT_SET1
 
 void MulMat::relu(int n, const float * x, float * y) {
-    for (int j = 0; j < n; ++j) y[j] = x[j] > 0 ? x[j] : 0;
+    int i = 0;
+#if defined __AVX2__
+    if (i + 7 < n) {
+        for (; i + 7 < n; i += 8) {
+            auto xm = _mm256_loadu_ps(x + i);
+            _mm256_storeu_ps(y + i, _mm256_max_ps(xm, _mm256_setzero_ps()));
+        }
+    }
+#endif
+    for (; i < n; ++i) y[i] = x[i] > 0 ? x[i] : 0;
 }
 
 #endif
@@ -2528,19 +2547,29 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
             }
 #elif defined __AVX2__
             static_assert(head_dim % 16 == 0);
-            std::memset(v_prime, 0, head_dim*sizeof(float));
-            std::memset(out_val, 0, head_dim*sizeof(float));
-            for (int col = 0; col < head_dim; ++col) {
-                const auto vk = _mm256_set1_ps(k_t[col]);
-                const auto vq = _mm256_set1_ps(q_t[col]);
-                const float * sc = state + col * head_dim;
-                for (int row = 0; row < head_dim; row += 16) {
-                    const auto s0 = _mm256_loadu_ps(sc + row + 0);
-                    const auto s1 = _mm256_loadu_ps(sc + row + 8);
-                    _mm256_storeu_ps(v_prime + row + 0, _mm256_fmadd_ps(s0, vk, _mm256_loadu_ps(v_prime + row + 0)));
-                    _mm256_storeu_ps(v_prime + row + 8, _mm256_fmadd_ps(s1, vk, _mm256_loadu_ps(v_prime + row + 8)));
-                    _mm256_storeu_ps(out_val + row + 0, _mm256_fmadd_ps(s0, vq, _mm256_loadu_ps(out_val + row + 0)));
-                    _mm256_storeu_ps(out_val + row + 8, _mm256_fmadd_ps(s1, vq, _mm256_loadu_ps(out_val + row + 8)));
+            // v_prime = state^T*k and out_val = state^T*q are FP32 matvecs sharing the same state loads.
+            // Process a tile of 8 row-groups per column pass so the 8+8 accumulators fit in the 16 AVX
+            // registers (no spilling), while each state element is still read exactly once over all tiles.
+            const int n_groups = head_dim / 8;
+            for (int g0 = 0; g0 < n_groups; g0 += 8) {
+                const int ng = n_groups - g0 < 8 ? n_groups - g0 : 8;
+                __m256 vp_acc[8], ov_acc[8];
+                for (int gi = 0; gi < ng; ++gi) {
+                    vp_acc[gi] = _mm256_setzero_ps();
+                    ov_acc[gi] = _mm256_setzero_ps();
+                }
+                for (int col = 0; col < head_dim; ++col) {
+                    const __m256 vk = _mm256_set1_ps(k_t[col]);
+                    const __m256 vq = _mm256_set1_ps(q_t[col]);
+                    for (int gi = 0; gi < ng; ++gi) {
+                        const __m256 vs = _mm256_loadu_ps(state + g0*8 + 8*gi + col*head_dim);
+                        vp_acc[gi] = _mm256_fmadd_ps(vs, vk, vp_acc[gi]);
+                        ov_acc[gi] = _mm256_fmadd_ps(vs, vq, ov_acc[gi]);
+                    }
+                }
+                for (int gi = 0; gi < ng; ++gi) {
+                    _mm256_storeu_ps(v_prime + g0*8 + 8*gi, vp_acc[gi]);
+                    _mm256_storeu_ps(out_val  + g0*8 + 8*gi, ov_acc[gi]);
                 }
             }
             const auto vbeta = _mm256_set1_ps(beta_val);
@@ -3486,13 +3515,29 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 for (int j = 0; j < n_this_thread; ++j) score_th[j] = 0.0f;
             }
             auto kq_i = kq_th;
-            for (int i = 0; i < int(q->ne[1]); ++i) {
-                float wi = this_w[i];
-                for (int j = 0; j < n_this_thread; ++j) {
-                    float relu = kq_i[j] > 0.0f ? kq_i[j] : 0.0f;
-                    score_th[j] += wi * relu;
+#ifdef __AVX2__
+            if (n_this_thread % 8 == 0) {
+                auto vzero = _mm256_setzero_ps();
+                for (int i = 0; i < int(q->ne[1]); ++i) {
+                    auto vw = _mm256_set1_ps(this_w[i]);
+                    for (int j = 0; j < n_this_thread; j += 8) {
+                        auto relu = _mm256_max_ps(vzero, _mm256_loadu_ps(kq_i + j));
+                        auto acc  = _mm256_fmadd_ps(vw, relu, _mm256_loadu_ps(score_th + j));
+                        _mm256_storeu_ps(score_th + j, acc);
+                    }
+                    kq_i += n_this_thread;
                 }
-                kq_i += n_this_thread;
+            } else
+#endif
+            {
+                for (int i = 0; i < int(q->ne[1]); ++i) {
+                    float wi = this_w[i];
+                    for (int j = 0; j < n_this_thread; ++j) {
+                        float relu = kq_i[j] > 0.0f ? kq_i[j] : 0.0f;
+                        score_th[j] += wi * relu;
+                    }
+                    kq_i += n_this_thread;
+                }
             }
         }
         barrier(barrier_data);
