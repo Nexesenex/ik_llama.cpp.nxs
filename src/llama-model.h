@@ -815,7 +815,7 @@ struct llama_model {
 
     size_t max_nodes(int n_tokens) const {
         auto n_tensors = tensors_by_name.size();
-        if (split_mode == LLAMA_SPLIT_MODE_GRAPH && !devices.empty()) n_tensors *= devices.size();
+        if (split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL && !devices.empty()) n_tensors *= devices.size();
         if (arch == LLM_ARCH_KIMI_K3) {
             return std::max<size_t>(n_tokens * 160, 64u * n_tensors);
         }
