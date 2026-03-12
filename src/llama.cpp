@@ -11232,20 +11232,20 @@ void llama_free_model(struct llama_model * model) {
     delete model;
 }
 
-static void llama_repack_up_gate_exps(llama_context & lctx) {
+static void llama_concatenate_up_gate_exps(llama_context & lctx) {
     auto & model = const_cast<llama_model &>(lctx.model);
     if (model.up_gate_repacked) {
         return;
     }
     model.up_gate_repacked = true;
-    bool needs_repack = false;
+    bool needs_concatenate = false;
     for (auto & l : model.layers) {
         if (l.ffn_up_gate_exps && l.ffn_up_exps && l.ffn_gate_exps &&
            !l.ffn_up_gate_exps->extra) {
-            needs_repack = true; break;
+            needs_concatenate = true; break;
         }
     }
-    if (!needs_repack) return;
+    if (!needs_concatenate) return;
 #ifdef GGML_NUMA_SHARD
     if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
         GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
@@ -11274,7 +11274,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
             if (nbytes > aux_buffer_gate.size()) {
                 aux_buffer_gate.resize(nbytes);
             }
-            LLAMA_LOG_INFO("%s: repacking up/gate experts weight in layer %d\n", __func__, il);
+            LLAMA_LOG_INFO("%s: Concatenating up/gate experts weight in layer %d\n", __func__, il);
             ggml_backend_tensor_get(l.ffn_up_exps, aux_buffer_up.data(), 0, nbytes);
             ggml_backend_tensor_get(l.ffn_gate_exps, aux_buffer_gate.data(), 0, nbytes);
             if (aux_buffer_up_gate.size() < 2*nbytes) {
@@ -11300,7 +11300,7 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
                 if (nbytes > aux_buffer_gate.size()) {
                     aux_buffer_gate.resize(nbytes);
                 }
-                LLAMA_LOG_INFO("%s: repacking up/gate experts bias in layer %d\n", __func__, il);
+                LLAMA_LOG_INFO("%s: Concatenating up/gate experts bias in layer %d\n", __func__, il);
                 ggml_backend_tensor_get(l.ffn_up_exps_b, aux_buffer_up.data(), 0, nbytes);
                 ggml_backend_tensor_get(l.ffn_gate_exps_b, aux_buffer_gate.data(), 0, nbytes);
                 if (aux_buffer_up_gate.size() < 2*nbytes) {
@@ -12348,7 +12348,7 @@ static struct llama_context * llama_init_from_model_impl(
             }
 
 #endif
-            llama_repack_up_gate_exps(*ctx);
+            llama_concatenate_up_gate_exps(*ctx);
 #ifdef GGML_NUMA_SHARD
 
             // --numa shard: place the (now final) weights before building graphs
