@@ -285,6 +285,7 @@ struct cmd_params {
     bool rcache = false;
     bool sas = false;
     int  max_gpu_per_split = 0;
+    float split_adjust_step_frequency = 0.5f;
     bool print_overrides = false;
     bool sweep_memory = false;
     bool fit = false;
@@ -346,6 +347,7 @@ static const cmd_params cmd_params_defaults = {
     /* rcache               */ false,
     /* sas                  */ false,
     /* max_gpu_per_split    */ 0,
+    /* split_adjust_step_frequency */ 0.5f,
     /* print_overrides      */ false,
     /* sweep_memory         */ false,
     /* fit                  */ false,
@@ -431,6 +433,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  --fit <0|1>                         (default: %s)\n", cmd_params_defaults.fit ? "1" : "0");
     printf("  --fit-margin N                      (default: %d)\n", cmd_params_defaults.fit_margin);
     printf("  --max-gpu-per-split <N>             (default: %d)\n", cmd_params_defaults.max_gpu_per_split);
+    printf("  -sasf, --split-adjust-step-frequency <F> (default: %.1f, <1: legacy formula, >=1: direct)\n", cmd_params_defaults.split_adjust_step_frequency);
     printf("        --print-overrides <0|1>       (default: %s)\n", cmd_params_defaults.print_overrides ? "1" : "0");
     printf("  --sweep-memory                      report the process RSS high-water mark and the VRAM delta (default: 0)\n");
     printf("  other llama-server options          one value for the run (see llama-server --help)\n");
@@ -877,6 +880,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 break;
             }
             params.max_gpu_per_split = std::stoi(argv[i]);
+        } else if (arg == "--split-adjust-step-frequency" || arg == "-sasf") {
+            // -sasf is the documented alias; keep it local so main's common
+            // fallback does not set extra and get overridden below.
+            if (++i >= argc) {
+                invalid_param = true;
+                break;
+            }
+            params.split_adjust_step_frequency = std::stof(argv[i]);
         } else if (arg == "-rcache" || arg == "--rope-cache") {
             params.rcache = has_value(i, argc, argv) ? std::stoi(argv[++i]) : 1;
         } else if (arg == "-thp" || arg == "--transparent-huge-pages") {
@@ -1141,6 +1152,7 @@ struct cmd_params_instance {
     int n_cpu_moe = 0;
     bool fit = false;
     int  fit_margin = 0;
+    float split_adjust_step_frequency = 0.5f;
     const llama_model_tensor_buft_override* buft_overrides;
     std::vector<int32_t> cpu_affinity;
     const gpt_params * extra = nullptr;
@@ -1170,6 +1182,7 @@ struct cmd_params_instance {
         mparams.fit_margin = fit_margin;
         mparams.type_k = type_k;
         mparams.type_v = type_v;
+        mparams.split_adjust_step_frequency = split_adjust_step_frequency;
         if (fit) {
             mparams.max_ctx_size = n_prompt + n_gen;
             mparams.n_ubatch = n_ubatch;
@@ -1202,6 +1215,7 @@ struct cmd_params_instance {
                          attn_max_batch == other.attn_max_batch)) &&
                max_gpu_per_split == other.max_gpu_per_split &&
                n_cpu_moe == other.n_cpu_moe &&
+               split_adjust_step_frequency == other.split_adjust_step_frequency &&
                tensor_split == other.tensor_split;
     }
 
@@ -1306,6 +1320,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_cpu_moe    = */ ncmoe,
                 /* .fit          = */ params.fit,
                 /* .git_margin   = */ params.fit_margin,
+                /* .split_adjust_step_frequency = */ params.split_adjust_step_frequency,
                 /* .buft_overrides=*/ params.buft_overrides.data(),
             };
             instances.push_back(instance);
@@ -1354,6 +1369,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_cpu_moe    = */ ncmoe,
                 /* .fit          = */ params.fit,
                 /* .git_margin   = */ params.fit_margin,
+                /* .split_adjust_step_frequency = */ params.split_adjust_step_frequency,
                 /* .buft_overrides=*/ params.buft_overrides.data(),
             };
             instances.push_back(instance);
@@ -1402,6 +1418,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_cpu_moe    = */ ncmoe,
                 /* .fit          = */ params.fit,
                 /* .git_margin   = */ params.fit_margin,
+                /* .split_adjust_step_frequency = */ params.split_adjust_step_frequency,
                 /* .buft_overrides=*/ params.buft_overrides.data(),
             };
             instances.push_back(instance);
@@ -1450,6 +1467,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .n_cpu_moe    = */ ncmoe,
                 /* .fit          = */ params.fit,
                 /* .git_margin   = */ params.fit_margin,
+                /* .split_adjust_step_frequency = */ params.split_adjust_step_frequency,
                 /* .buft_overrides=*/ params.buft_overrides.data(),
             };
             instances.push_back(instance);
@@ -1508,6 +1526,7 @@ struct test {
     int  n_cpu_moe = 0;
     bool fit = false;
     int  fit_margin = 0;
+    float split_adjust_step_frequency = 0.5f;
     std::string override_tensor;
     std::string extra_args;
     int n_prompt;
@@ -1560,6 +1579,7 @@ struct test {
         n_cpu_moe = inst.n_cpu_moe;
         fit = inst.fit;
         fit_margin = inst.fit_margin;
+        split_adjust_step_frequency = inst.split_adjust_step_frequency;
         no_fug = inst.no_fug;
         use_thp = inst.use_thp;
         no_ooae = inst.no_ooae;
@@ -1662,7 +1682,8 @@ struct test {
             field == "model_size" || field == "model_n_params" ||
             field == "n_gpu_layers" || field == "main_gpu" ||
             field == "n_prompt" || field == "n_gen" || field == "mla_attn" || field == "attn_max_batch" ||
-            field == "avg_ns" || field == "stddev_ns" || field == "max_gpu_per_split" || field == "n_cpu_moe") {
+            field == "avg_ns" || field == "stddev_ns" || field == "max_gpu_per_split" ||
+            field == "n_cpu_moe" || field == "split_adjust_step_frequency") {
             return INT;
         }
         if (field == "cuda" || field == "vulkan" || field == "metal" ||
@@ -1714,7 +1735,7 @@ struct test {
             tensor_split_str, std::to_string(use_mmap), std::to_string(embeddings),
             std::to_string(repack), std::to_string(mqkv), std::to_string(muge), std::to_string(defer_experts), std::to_string(fmoe), std::to_string(ger),
             std::to_string(no_fug), std::to_string(use_thp), std::to_string(no_ooae), std::to_string(rcache), std::to_string(sas),
-            std::to_string(max_gpu_per_split),
+            std::to_string(max_gpu_per_split), std::to_string(split_adjust_step_frequency),
             cuda_params, override_tensor, extra_args,
             std::to_string(n_prompt), std::to_string(n_gen), test_time,
             std::to_string(avg_ns()), std::to_string(stdev_ns()),
@@ -1736,7 +1757,8 @@ struct test {
             "n_gpu_layers", "n_cpu_moe", "split_mode",
             "main_gpu", "no_kv_offload", "flash_attn", "mla_attn", "attn_max_batch", "ser", "reuse",
             "tensor_split", "use_mmap", "embeddings", "repack", "mqkv", "muge", "defer_experts", "fused_moe", "grouped_er",
-            "no_fused_up_gate", "use_thp", "no_ooae", "rcache", "sas", "max_gpu_per_split", "cuda_params", "override_tensor", "extra_args",
+            "no_fused_up_gate", "use_thp", "no_ooae", "rcache", "sas", "max_gpu_per_split", "split_adjust_step_frequency",
+            "cuda_params", "override_tensor", "extra_args",
             "n_prompt", "n_gen", "test_time",
             "avg_ns", "stddev_ns",
             "avg_ts", "stddev_ts", "rss_hwm_mib", "vram_delta_mib", "test",
@@ -1934,6 +1956,9 @@ struct markdown_printer : public printer {
         if (field == "max_gpu_per_split") {
             return 7;
         }
+        if (field == "split_adjust_step_frequency") {
+            return 7;
+        }
         if (field == "use_thp") {
             return 3;
         }
@@ -2015,6 +2040,9 @@ struct markdown_printer : public printer {
         }
         if (field == "max_gpu_per_split") {
             return "max_gpu_per_split";
+        }
+        if (field == "split_adjust_step_frequency") {
+            return "split_adjust_step_frequency";
         }
         if (field == "use_thp") {
             return "thp";
@@ -2137,6 +2165,9 @@ struct markdown_printer : public printer {
         }
         if (params.max_gpu_per_split != cmd_params_defaults.max_gpu_per_split) {
             fields.emplace_back("max_gpu_per_split");
+        }
+        if (params.split_adjust_step_frequency != cmd_params_defaults.split_adjust_step_frequency) {
+            fields.emplace_back("split_adjust_step_frequency");
         }
         if (params.muge != cmd_params_defaults.muge) {
             fields.emplace_back("muge");
