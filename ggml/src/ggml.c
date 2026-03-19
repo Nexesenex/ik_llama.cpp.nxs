@@ -3535,8 +3535,8 @@ inline static void ggml_vec_cpy_f32 (const int n, float * y, const float * x) {
 inline static void ggml_vec_neg_f32 (const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX__)
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, _mm256_sub_ps(zero, _mm256_loadu_ps(x + i)));
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, _mm256_xor_ps(_mm256_loadu_ps(x + i), sign_mask));
 #endif
     for (; i < n; ++i) y[i]  = -x[i];
 }
@@ -4033,9 +4033,39 @@ inline static void ggml_vec_scale_f16(const int n, ggml_fp16_t * y, const float 
 }
 
 inline static void ggml_vec_norm_f32 (const int n, float * s, const float * x) { ggml_vec_dot_f32(n, s, 0, x, 0, x, 0, 1); *s = sqrtf(*s);   }
-inline static void ggml_vec_sqr_f32  (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = x[i]*x[i];   }
-inline static void ggml_vec_sqrt_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = sqrtf(x[i]); }
-inline static void ggml_vec_log_f32  (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = logf(x[i]);   }
+inline static void ggml_vec_sqr_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX__)
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vy = _mm256_mul_ps(vx, vx);
+        _mm256_storeu_ps(y + i, vy);
+    }
+#endif
+    for (; i < n; ++i) y[i] = x[i] * x[i];
+}
+inline static void ggml_vec_sqrt_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX__)
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vy = _mm256_sqrt_ps(vx);
+        _mm256_storeu_ps(y + i, vy);
+    }
+#endif
+    for (; i < n; ++i) y[i] = sqrtf(x[i]);
+}
+inline static void ggml_vec_log_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vy = _mm256_log_ps(vx);
+        _mm256_storeu_ps(y + i, vy);
+    }
+#endif
+    for (; i < n; ++i) y[i] = logf(x[i]);
+}
 inline static void ggml_vec_abs_f32  (const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX__)
@@ -4068,7 +4098,20 @@ inline static void ggml_vec_step_f32 (const int n, float * y, const float * x) {
     for (; i < n; ++i) y[i] = (x[i] > 0.f) ? 1.f : 0.f;
 }
 //inline static void ggml_vec_tanh_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = tanhf(x[i]);  }
-inline static void ggml_vec_elu_f32  (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = (x[i] > 0.f) ? x[i] : expm1f(x[i]); }
+inline static void ggml_vec_elu_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 zero = _mm256_setzero_ps();
+    __m256 one = _mm256_set1_ps(1.0f);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 ve = _mm256_sub_ps(_mm256_exp_ps(vx), one);
+        __m256 mask = _mm256_cmp_ps(vx, zero, _CMP_GT_OQ);
+        _mm256_storeu_ps(y + i, _mm256_blendv_ps(ve, vx, mask));
+    }
+#endif
+    for (; i < n; ++i) y[i] = (x[i] > 0.f) ? x[i] : expm1f(x[i]);
+}
 inline static void ggml_vec_relu_f32 (const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX__)
@@ -4089,15 +4132,124 @@ inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float 
 #endif
     for (; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f);
 }
-inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
+inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 one = _mm256_set1_ps(1.0f);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 ve = _mm256_exp_ps(_mm256_xor_ps(vx, sign_mask));
+        _mm256_storeu_ps(y + i, _mm256_div_ps(one, _mm256_add_ps(one, ve)));
+    }
+#endif
+    for (; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i]));
+}
 inline static float ggml_compute_softplus_f32(const float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
 inline static float ggml_compute_sqrt_softplus_f32(const float x) { return sqrtf(ggml_compute_softplus_f32(x)); }
-inline static void ggml_vec_exp_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = expf(x[i]); }
-inline static void ggml_vec_softplus_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = ggml_compute_softplus_f32(x[i]); }
-inline static void ggml_vec_sqrt_softplus_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = ggml_compute_sqrt_softplus_f32(x[i]); }
-// TODO: optimize performance
-inline static void ggml_vec_hardswish_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = x[i] * fminf(1.0f, fmaxf(0.0f, (x[i] + 3.0f) / 6.0f)); }
-inline static void ggml_vec_hardsigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = fminf(1.0f, fmaxf(0.0f, (x[i] + 3.0f) / 6.0f)); }
+inline static void ggml_vec_softplus_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 twenty = _mm256_set1_ps(20.0f);
+    __m256 one = _mm256_set1_ps(1.0f);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 ve = _mm256_exp_ps(vx);
+        __m256 vlog = _mm256_log_ps(_mm256_add_ps(one, ve));
+        __m256 mask = _mm256_cmp_ps(vx, twenty, _CMP_GT_OQ);
+        _mm256_storeu_ps(y + i, _mm256_blendv_ps(vlog, vx, mask));
+    }
+#endif
+    for (; i < n; ++i) y[i] = ggml_compute_softplus_f32(x[i]);
+}
+inline static void ggml_vec_sqrt_softplus_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 twenty = _mm256_set1_ps(20.0f);
+    __m256 one = _mm256_set1_ps(1.0f);
+    __m256 zero = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 ve = _mm256_exp_ps(vx);
+        __m256 vlog = _mm256_log_ps(_mm256_add_ps(one, ve));
+        __m256 vsoft = _mm256_blendv_ps(vlog, vx, _mm256_cmp_ps(vx, twenty, _CMP_GT_OQ));
+        vsoft = _mm256_max_ps(vsoft, zero);
+        _mm256_storeu_ps(y + i, _mm256_sqrt_ps(vsoft));
+    }
+#endif
+    for (; i < n; ++i) y[i] = ggml_compute_sqrt_softplus_f32(x[i]);
+}
+inline static void ggml_vec_exp_f32(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vy = _mm256_exp_ps(vx);
+        _mm256_storeu_ps(y + i, vy);
+    }
+#endif
+    for (; i < n; ++i) y[i] = expf(x[i]);
+}
+inline static void ggml_vec_hardswish_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    const __m512 inv_six = _mm512_set1_ps(1.0f/6.0f);
+    const __m512 three = _mm512_set1_ps(3.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 zero = _mm512_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        const __m512 xi = _mm512_loadu_ps(x + i);
+        const __m512 scaled = _mm512_mul_ps(_mm512_add_ps(xi, three), inv_six);
+        const __m512 clamped = _mm512_max_ps(zero, _mm512_min_ps(scaled, one));
+        _mm512_storeu_ps(y + i, _mm512_mul_ps(xi, clamped));
+    }
+#endif
+#if defined(__AVX2__)
+    // distinct names: __AVX2__ is also defined in AVX512 builds, where the
+    // __m512 block above already declared these in the same scope
+    const __m256 inv_six8 = _mm256_set1_ps(1.0f/6.0f);
+    const __m256 three8 = _mm256_set1_ps(3.0f);
+    const __m256 one8 = _mm256_set1_ps(1.0f);
+    const __m256 zero8 = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        const __m256 xi = _mm256_loadu_ps(x + i);
+        const __m256 scaled = _mm256_mul_ps(_mm256_add_ps(xi, three8), inv_six8);
+        const __m256 clamped = _mm256_max_ps(zero8, _mm256_min_ps(scaled, one8));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(xi, clamped));
+    }
+#endif
+    for (; i < n; ++i) y[i] = x[i] * fminf(1.0f, fmaxf(0.0f, (x[i] + 3.0f) / 6.0f));
+}
+inline static void ggml_vec_hardsigmoid_f32 (const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+    const __m512 inv_six = _mm512_set1_ps(1.0f/6.0f);
+    const __m512 three = _mm512_set1_ps(3.0f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 zero = _mm512_setzero_ps();
+    for (; i + 15 < n; i += 16) {
+        const __m512 xi = _mm512_loadu_ps(x + i);
+        const __m512 scaled = _mm512_mul_ps(_mm512_add_ps(xi, three), inv_six);
+        const __m512 clamped = _mm512_max_ps(zero, _mm512_min_ps(scaled, one));
+        _mm512_storeu_ps(y + i, clamped);
+    }
+#endif
+#if defined(__AVX2__)
+    // distinct names: __AVX2__ is also defined in AVX512 builds, where the
+    // __m512 block above already declared these in the same scope
+    const __m256 inv_six8 = _mm256_set1_ps(1.0f/6.0f);
+    const __m256 three8 = _mm256_set1_ps(3.0f);
+    const __m256 one8 = _mm256_set1_ps(1.0f);
+    const __m256 zero8 = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        const __m256 xi = _mm256_loadu_ps(x + i);
+        const __m256 scaled = _mm256_mul_ps(_mm256_add_ps(xi, three8), inv_six8);
+        const __m256 clamped = _mm256_max_ps(zero8, _mm256_min_ps(scaled, one8));
+        _mm256_storeu_ps(y + i, clamped);
+    }
+#endif
+    for (; i < n; ++i) y[i] = fminf(1.0f, fmaxf(0.0f, (x[i] + 3.0f) / 6.0f));
+}
 
 static const float GELU_QUICK_COEF = -1.702f;
 static const float GELU_COEF_A     = 0.044715f;
@@ -4942,7 +5094,19 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 }
 
 inline static void ggml_vec_gelu_erf_f32(const int n, float * y, const float * x) {
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 half = _mm256_set1_ps(0.5f);
+    __m256 one = _mm256_set1_ps(1.0f);
+    __m256 sqrt2_inv = _mm256_set1_ps(SQRT_2_INV);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 verf = _mm256_erf_ps(_mm256_mul_ps(vx, sqrt2_inv));
+        __m256 vgelu = _mm256_mul_ps(_mm256_mul_ps(half, vx), _mm256_add_ps(one, verf));
+        _mm256_storeu_ps(y + i, vgelu);
+    }
+#endif
+    for (; i < n; ++i) {
         y[i] = ggml_gelu_erf_f32(x[i]);
     }
 }
@@ -5057,18 +5221,40 @@ inline static float ggml_silu_backward_f32(float x, float dy) {
 }
 
 inline static void ggml_vec_silu_backward_f32(const int n, float * dx, const float * x, const float * dy) {
-    for (int i = 0; i < n; ++i) {
-        dx[i] = ggml_silu_backward_f32(x[i], dy[i]);
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 one = _mm256_set1_ps(1.0f);
+    __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vdy = _mm256_loadu_ps(dy + i);
+        __m256 vs = _mm256_div_ps(one, _mm256_add_ps(one, _mm256_exp_ps(_mm256_xor_ps(vx, sign_mask))));
+        __m256 vtmp = _mm256_mul_ps(vx, _mm256_sub_ps(one, vs));
+        _mm256_storeu_ps(dx + i, _mm256_mul_ps(_mm256_mul_ps(vdy, vs), _mm256_add_ps(one, vtmp)));
     }
+#endif
+    for (; i < n; ++i) dx[i] = ggml_silu_backward_f32(x[i], dy[i]);
 }
 
 inline static void ggml_vec_sum_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
-    ggml_float sum = 0.0;
-    for (int i = 0; i < n; ++i) {
-        sum += (ggml_float)x[i];
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 vsum = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        vsum = _mm256_add_ps(vsum, _mm256_loadu_ps(x + i));
     }
-    *s = sum;
+    __m128 hi = _mm256_extractf128_ps(vsum, 1);
+    __m128 lo = _mm256_castps256_ps128(vsum);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    ggml_float sum = (ggml_float)_mm_cvtss_f32(lo);
+#else
+    ggml_float sum = 0.0;
+#endif
+    for (; i < n; ++i) sum += (ggml_float)x[i];
+    *s = (float)sum;
 #else
     vDSP_sve(x, 1, s, n);
 #endif
@@ -5100,10 +5286,22 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
-    float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
-        max = MAX(max, x[i]);
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 vmax = _mm256_set1_ps(-INFINITY);
+    for (; i + 7 < n; i += 8) {
+        vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(x + i));
     }
+    __m128 hi = _mm256_extractf128_ps(vmax, 1);
+    __m128 lo = _mm256_castps256_ps128(vmax);
+    lo = _mm_max_ps(lo, hi);
+    lo = _mm_max_ps(lo, _mm_shuffle_ps(lo, lo, _MM_SHUFFLE(1,0,3,2)));
+    lo = _mm_max_ps(lo, _mm_movehl_ps(lo, lo));
+    float max = _mm_cvtss_f32(lo);
+#else
+    float max = -INFINITY;
+#endif
+    for (; i < n; ++i) max = MAX(max, x[i]);
     *s = max;
 #else
     vDSP_maxv(x, 1, s, n);
@@ -5126,9 +5324,18 @@ inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
 }
 
 inline static void ggml_vec_reglu_f32 (const int n, float * y, const float * x, const float * g) {
-    for (int i = 0; i < n; ++i) {
-        y[i] = (x[i] > 0.f) ? x[i] * g[i] : 0.f;
+    int i = 0;
+#if defined(__AVX2__)
+    __m256 zero = _mm256_setzero_ps();
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vg = _mm256_loadu_ps(g + i);
+        __m256 vprod = _mm256_mul_ps(vx, vg);
+        __m256 mask = _mm256_cmp_ps(vx, zero, _CMP_GT_OQ);
+        _mm256_storeu_ps(y + i, _mm256_blendv_ps(zero, vprod, mask));
     }
+#endif
+    for (; i < n; ++i) y[i] = (x[i] > 0.f) ? x[i] * g[i] : 0.f;
 }
 
 inline static void ggml_vec_reglu_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x, const ggml_fp16_t * g) {
@@ -5185,7 +5392,20 @@ inline static void ggml_vec_geglu_bf16(const int n, ggml_bf16_t * y, const ggml_
 }
 
 inline static void ggml_vec_geglu_erf_f32(const int n, float * y, const float * x, const float * g) {
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+#if defined(__AVX2__) && defined(_MSC_VER) && !defined(__clang__)
+    __m256 half = _mm256_set1_ps(0.5f);
+    __m256 one = _mm256_set1_ps(1.0f);
+    __m256 sqrt2_inv = _mm256_set1_ps(SQRT_2_INV);
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vg = _mm256_loadu_ps(g + i);
+        __m256 verf = _mm256_erf_ps(_mm256_mul_ps(vx, sqrt2_inv));
+        __m256 vgelu = _mm256_mul_ps(_mm256_mul_ps(half, vx), _mm256_add_ps(one, verf));
+        _mm256_storeu_ps(y + i, _mm256_mul_ps(vgelu, vg));
+    }
+#endif
+    for (; i < n; ++i) {
         float xi = x[i];
         y[i] = 0.5f * xi * (1.0f + erff(xi*SQRT_2_INV)) * g[i];
     }
