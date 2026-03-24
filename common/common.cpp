@@ -4284,6 +4284,69 @@ std::string gpt_params_get_system_info(const gpt_params & params) {
     return os.str();
 }
 
+static void common_minilog_callback(ggml_log_level level, const char * text, void * user_data) {
+    (void) user_data;
+    // never suppress warnings or errors (CONT carries no level: still filter it, error
+    // continuations rarely match the load-table patterns below)
+    if (level >= GGML_LOG_LEVEL_WARN && level != GGML_LOG_LEVEL_CONT) {
+        LOG_TEE("%s", text);
+        return;
+    }
+    const char * skip_patterns[] = {
+        "Setting default device in layer",
+        "llama_model_loader: Dumping metadata",
+        "llama_model_loader: - kv  ",
+        "validate_override:",
+        "load: printing all EOG",
+        "load:   - ",
+        "load: special tokens cache",
+        "load: special_",
+        "load: token to piece cache",
+        "llm_load_print_meta:",
+        "print_info:",
+        "------------------- Layer sizes",
+        "-------------------------------",
+        // "llm_load_tensors:",
+        "==========================",
+        "merging up/gate in layer",
+        "repacking up/gate experts weight in layer",
+        "model has unused ",
+        "Setting default ",
+        "buffer type overriden to CPU",
+    };
+    for (const char * pat : skip_patterns) {
+        if (strstr(text, pat) != nullptr) {
+            return;
+        }
+    }
+    int i = 0;
+    while (text[i] == ' ' || text[i] == '\t') {
+        i++;
+    }
+    // anchored at line start: only the load-table lines begin with these words,
+    // error text merely mentioning them elsewhere still shows
+    const char * skip_prefixes[] = {
+        "Layer ",
+        "Tensor ",
+        "GPU ",
+    };
+    for (const char * pat : skip_prefixes) {
+        if (strncmp(text + i, pat, strlen(pat)) == 0) {
+            return;
+        }
+    }
+    if (text[i] == ',' || text[i] == '(' || text[i] == ')'|| (text[i] >= '0' && text[i] <= '9')) {
+        return;
+    }
+    LOG_TEE("%s", text);
+}
+
+void common_params_minilog(const gpt_params & params) {
+    if (params.minilog) {
+        llama_log_set(common_minilog_callback, nullptr);
+    }
+}
+
 //
 // String utils
 //
