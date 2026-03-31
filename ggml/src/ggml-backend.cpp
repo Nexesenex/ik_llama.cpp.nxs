@@ -2623,7 +2623,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // record the event of this copy
-                if (split->n_inputs > 0) {
+                if (sched->n_copies > 1 && split->n_inputs > 0) {
                     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                         ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                     }
@@ -2700,9 +2700,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 //}
 
                 // record the event of this copy
-                if (split->n_inputs > 0) {
+                if (sched->n_copies > 1 && split->n_inputs > 0) {
                     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        printf("Recording event %d, %d\n", split_backend_id, sched->cur_copy);
                         ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
                     }
                 }
@@ -2942,7 +2941,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // record the event of this copy
-        if (split->n_inputs > 0) {
+        // Batch optimization: only check event recording when n_copies > 1 (pipeline parallelism)
+        // For single-copy mode (n_copies == 1), events are not used and can be skipped
+        if (sched->n_copies > 1 && split->n_inputs > 0) {
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
             }
