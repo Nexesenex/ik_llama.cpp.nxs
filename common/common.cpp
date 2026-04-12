@@ -5055,7 +5055,7 @@ static void common_minilog_callback(ggml_log_level level, const char * text, voi
         // "llm_load_tensors:",
         "==========================",
         "merging up/gate in layer",
-        "concatenating up/gate experts weight in layer",
+        "llama_concatenate_up_gate_exps:",
         "model has unused ",
         "Setting default ",
         "buffer type overriden to CPU",
