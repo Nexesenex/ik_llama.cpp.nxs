@@ -6314,6 +6314,11 @@ static bool is_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph *
     }
 
     const bool has_copy_mask = graph->indirect_copy.size() == size_t(cgraph->n_nodes);
+
+    if (!cuda_graph_update_required && cgraph->reused) {
+        return false;
+    }
+
     // Loop over nodes in GGML graph to determine if CUDA graph update is required
     // and store properties to allow this comparison for the next token
     for (int i = 0; i < cgraph->n_nodes; i++) {
