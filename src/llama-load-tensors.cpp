@@ -8213,7 +8213,39 @@ bool create_tensors_helper::create_tensors() {
                     LLAMA_LOG_INFO("%s: not splitting output tensor because buffer is host\n", __func__);
                 } else {
                     auto ctx_split = ctx_map[model.buft_output.buft_matrix];
-                    auto split = create_split(model.output->ne[1], 16, model.splits, mem_used);
+                    std::vector<int> split;
+                    int nr = model.output->ne[1];
+                    int granularity = 16;
+                    if (model.split_output_tensor > 1 && model.split_output_tensor < (int)model.splits.size()) {
+                        int n_devices = (int)mem_used.size();
+                        std::vector<std::pair<size_t, int>> remaining;
+                        for (int i = 0; i < n_devices; ++i) {
+                            // vram_free[] was captured before the split planning started and
+                            // mem_used[] accumulates the tensors planned since, so this is the
+                            // capacity actually left on the device (vram_total would ignore
+                            // memory already held by other processes)
+                            // saturate: an oversubscribed GPU (mem_used > vram_free) must rank as
+                            // having no remaining VRAM, not wrap around to ~2^64 and look the most free
+                            const size_t remaining_vram = vram_free[i] > mem_used[i] ? vram_free[i] - mem_used[i] : 0;
+                            remaining.push_back({remaining_vram, i});
+                        }
+                        int n_gpus = std::min(model.split_output_tensor, n_devices);
+                        std::partial_sort(remaining.begin(), remaining.begin() + n_gpus, remaining.end(),
+                            std::greater<std::pair<size_t, int>>{});
+                        int nchunk = nr / granularity;
+                        int per_gpu = nchunk / n_gpus;
+                        int extra = nchunk % n_gpus;
+                        split.resize(n_devices, 0);
+                        for (int j = 0; j < n_gpus; ++j) {
+                            int gpu_idx = remaining[j].second;
+                            split[gpu_idx] = (per_gpu + (j < extra ? 1 : 0)) * granularity;
+                        }
+                        // keep the row remainder on the last selected GPU, like create_split()
+                        split[remaining[n_gpus - 1].second] += nr - nchunk*granularity;
+                        LLAMA_LOG_INFO("%s: splitting output tensor on top %d GPUs by remaining VRAM\n", __func__, n_gpus);
+                    } else {
+                        split = create_split(nr, granularity, model.splits, mem_used);
+                    }
                     prepare_split_tensors(1, ctx_split, model.output, model.split_output, split, mem_used);
                     if (auto it = split_tensors.find(model.output_norm); it != split_tensors.end() && !ggml_backend_buft_is_host(model.buft_output.buft_matrix)) {
                         auto ctx_split = ctx_map[model.buft_output.buft_matrix];
