@@ -36479,6 +36479,14 @@ int ggml_cpu_has_avx_ne_convert(void) {
 #endif
 }
 
+int ggml_cpu_has_avx_ifma(void) {
+#if defined(__AVXIFMA__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int ggml_cpu_has_iqk(void) {
     return GGML_IQK_CAPABLE;
 }
