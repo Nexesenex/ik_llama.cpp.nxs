@@ -36487,6 +36487,14 @@ int ggml_cpu_has_avx_ifma(void) {
 #endif
 }
 
+int ggml_cpu_has_cmpccxadd(void) {
+#if defined(__CMPCCXADD__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 int ggml_cpu_has_iqk(void) {
     return GGML_IQK_CAPABLE;
 }
