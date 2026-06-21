@@ -6439,6 +6439,45 @@ static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_c
         GGML_ASSERT(ok);
     }
 }
+
+static bool maintain_cuda_graph(ggml_backend_cuda_context * cuda_ctx, bool cuda_graph_update_required) {
+    auto graph = cuda_ctx->cur_graph;
+    if (graph->instance == nullptr) { // Create executable graph from captured graph.
+        cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            if (err == cudaErrorMemoryAllocation) {
+                cuda_ctx->disable_cuda_graphs_due_to_oom = true;
+            }
+            GGML_CUDA_LOG_WARN("%s: cudaGraphInstantiate failed (%s), disabling CUDA graphs and evaluating directly\n",
+                    __func__, cudaGetErrorString(err));
+            graph->disable_due_to_failed_graph_capture = true;
+            if (graph->graph != nullptr) {
+                cudaGraphDestroy(graph->graph);
+                graph->graph = nullptr;
+            }
+            return false;
+        }
+    }
+    if (cuda_graph_update_required) { // Update graph executable
+        if (!update_cuda_graph_executable(cuda_ctx, graph)) {
+            return false;
+        }
+    }
+    // Launch graph
+    cudaError_t launch_err = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
+    if (launch_err != cudaSuccess) {
+        cudaGetLastError();
+        if (launch_err == cudaErrorMemoryAllocation) {
+            cuda_ctx->disable_cuda_graphs_due_to_oom = true;
+            if (!g_cuda_nodes_executed) g_cuda_capture_oom = true;
+            throw std::runtime_error("CUDA out of memory");
+        }
+        CUDA_CHECK(launch_err);
+    }
+    g_cuda_nodes_executed = true; // the captured graph now runs on the stream
+    return true;
+}
 #endif
 
 static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
@@ -6525,47 +6564,20 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
             if (--ggml_cuda_lock_counter == 0) {
                 ggml_cuda_lock_cv.notify_all();
             }
-        } else {
+        }
+#endif
+        if (!graph_evaluated_or_captured) {
             graph_evaluated_or_captured = true; // ggml graph has been directly evaluated
         }
     }
 
+#ifdef USE_CUDA_GRAPH
     if (use_cuda_graph) {
-        if (graph->instance == nullptr) { // Create executable graph from captured graph.
-            cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
-            if (err != cudaSuccess) {
-                cudaGetLastError();
-                if (err == cudaErrorMemoryAllocation) {
-                    cuda_ctx->disable_cuda_graphs_due_to_oom = true;
-                }
-                GGML_CUDA_LOG_WARN("%s: cudaGraphInstantiate failed (%s), disabling CUDA graphs and evaluating directly\n",
-                        __func__, cudaGetErrorString(err));
-                evaluate_graph_directly(cuda_ctx, cgraph, graph);
-                return true;
-            }
+        if (!maintain_cuda_graph(cuda_ctx, cuda_graph_update_required)) {
+            evaluate_graph_directly(cuda_ctx, cgraph, graph);
         }
-        if (cuda_graph_update_required) { // Update graph executable
-            if (!update_cuda_graph_executable(cuda_ctx, graph)) {
-                evaluate_graph_directly(cuda_ctx, cgraph, graph);
-                return true;
-            }
-        }
-        // Launch graph
-        cudaError_t launch_err = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
-        if (launch_err != cudaSuccess) {
-            cudaGetLastError();
-            if (launch_err == cudaErrorMemoryAllocation) {
-                cuda_ctx->disable_cuda_graphs_due_to_oom = true;
-                if (!g_cuda_nodes_executed) g_cuda_capture_oom = true;
-                throw std::runtime_error("CUDA out of memory");
-            }
-            CUDA_CHECK(launch_err);
-        }
-        g_cuda_nodes_executed = true; // the captured graph now runs on the stream
-#else
-        graph_evaluated_or_captured = true;
-#endif  // USE_CUDA_GRAPH
     }
+#endif  // USE_CUDA_GRAPH
     return true;
 }
 
