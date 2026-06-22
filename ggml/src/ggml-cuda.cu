@@ -1027,9 +1027,8 @@ GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffe
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK_OOM(cudaDeviceSynchronize());
-    CUDA_CHECK_OOM(cudaMemset(ctx->dev_ptr, value, buffer->size));
-    CUDA_CHECK_OOM(cudaDeviceSynchronize());
+    CUDA_CHECK_OOM(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
+    CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
