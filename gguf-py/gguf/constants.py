@@ -2945,6 +2945,7 @@ class GGMLQuantizationType(IntEnum):
     Q8_1_X4   =  98
     Q8_2_X4   =  99
     Q6_0      = 133
+    Q6_1      = 180
     IQ1_BN    = 134
     IQ2_BN    = 135
     Q8_K64    = 136
@@ -3002,6 +3003,7 @@ class GGMLQuantizationType(IntEnum):
     IQ1_M_R4  = 229
     BF16_R16  = 230
     Q6_0_R4   = 233
+    Q6_1_R4   = 181
     IQ2_BN_R4 = 335
     IQ2_K_R4  = 337
     IQ3_K_R4  = 338
@@ -3078,6 +3080,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_IQ4_KS        = 145 #except 1d tensors
     MOSTLY_IQ3_KL        = 146 #except 1d tensors
     MOSTLY_IQ2_KS        = 147 #except 1d tensors
+    MOSTLY_Q6_1          = 180 #except 1d tensors
     MOSTLY_IQ4_KSS       = 148 #except 1d tensors
     MOSTLY_Q8_KV         = 149 #except 1d tensors
     MOSTLY_IQ5_KS        = 150 #except 1d tensors
@@ -3085,6 +3088,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_IQ3_KT        = 152 #except 1d tensors
     MOSTLY_IQ4_KT        = 153 #except 1d tensors
     MOSTLY_IQ3_KS        = 154 #except 1d tensors
+    MOSTLY_Q6_1_R4       = 181 #except 1d tensors
     MOSTLY_IQ2_KL        = 155 #except 1d tensors
     MOSTLY_IQ1_KT        = 156 #except 1d tensors
     MOSTLY_PQ2_0         = 157 #except 1d tensors  (Prism ternary, group-128)
@@ -3270,6 +3274,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_1_X4     : (  32,   36),
     GGMLQuantizationType.Q8_2_X4     : (  32,   36),
     GGMLQuantizationType.Q6_0        : (  32,   26),
+    GGMLQuantizationType.Q6_1        : (  32,   28),
     GGMLQuantizationType.Q2_0        : (  64,   18),
     GGMLQuantizationType.Q2_0_R8     : (  64,   18),
     GGMLQuantizationType.IQ1_BN      : (  64,   13),
@@ -3324,6 +3329,7 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.IQ1_M_R4    : (  32,    7),
     GGMLQuantizationType.BF16_R16    : (   1,    2),
     GGMLQuantizationType.Q6_0_R4     : (  32,   26),
+    GGMLQuantizationType.Q6_1_R4     : (  32,   28),
     GGMLQuantizationType.IQ2_BN_R4   : (  64,   16),
     GGMLQuantizationType.IQ2_K_R4    : ( 256,   76),
     GGMLQuantizationType.IQ3_K_R4    : ( 256,  110),

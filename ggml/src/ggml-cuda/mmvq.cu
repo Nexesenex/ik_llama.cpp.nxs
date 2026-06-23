@@ -16,6 +16,7 @@ static mmvq_launcher get_mmvq_launcher(ggml_type type) {
         case GGML_TYPE_Q4_1: return mul_mat_vec_q4_1_q8_1_cuda;
         case GGML_TYPE_Q5_0: return mul_mat_vec_q5_0_q8_1_cuda;
         case GGML_TYPE_Q5_1: return mul_mat_vec_q5_1_q8_1_cuda;
+        case GGML_TYPE_Q6_1: return mul_mat_vec_q6_1_q8_1_cuda;
         case GGML_TYPE_Q6_0: return mul_mat_vec_q6_0_q8_1_cuda;
         case GGML_TYPE_Q8_0: return mul_mat_vec_q8_0_q8_1_cuda;
         case GGML_TYPE_Q2_K: return mul_mat_vec_q2_K_q8_1_cuda;
