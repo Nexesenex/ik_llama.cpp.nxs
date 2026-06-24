@@ -3817,6 +3817,11 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.ppl_output_type = std::stoi(argv[i]);
         return true;
     }
+    if (arg == "-ppl-run" || arg == "--ppl-run-params") {
+        CHECK_ARG
+        params.ppl_run_params.push_back(argv[i]);
+        return true;
+    }
     if (arg == "-ptc" || arg == "--print-token-count") {
         CHECK_ARG
         params.n_print = std::stoi(argv[i]);
@@ -4839,6 +4844,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "perplexity",  "       --ppl-stride N",         "stride for perplexity calculation (default: %d)", params.ppl_stride });
     options.push_back({ "perplexity",  "       --ppl-output-type {0,1}",
                                                                         "output type for perplexity calculation (default: %d)", params.ppl_output_type });
+    options.push_back({ "perplexity",  "   -ppl-run, --ppl-run-params S", "additional test run on the same loaded model (repeatable); S is a comma-separated list of overrides, e.g. \"ctx=4096,experts=8\" or \"file=french.txt\" or \"file=arc.bin,mode=mc\" or \"ctk=q8_0,ctv=q8_0,khad=1,vhad=1\" (keys: ctx, experts, file, mode, k_cache/ctk, v_cache/ctv, k_hadamard/khad, v_hadamard/vhad, ctk_first, ctk_last, ctv_first, ctv_last; the first/last keys take TYPE,N layer ranges)" });
 
     options.push_back({ "parallel" });
     options.push_back({ "*",           "-dt,   --defrag-thold N",       "KV cache defragmentation threshold (default: %.1f, < 0 - disabled)", (double)params.defrag_thold });
@@ -5819,6 +5825,54 @@ void fp8_auto_warning(const llama_model * model, llama_fp8_precision precision) 
     }
 }
 
+struct llama_context * common_create_context(struct llama_model * model, const gpt_params & params) {
+    auto cparams = common_context_params_to_llama(params);
+
+    llama_context * lctx = llama_init_from_model(model, cparams);
+    if (lctx == NULL) {
+        fprintf(stderr, "%s: error: failed to create context with model '%s'\n", __func__, params.model.c_str());
+        return nullptr;
+    }
+
+    for (auto [op, on_off] : params.offload_policy) {
+        llama_set_offload_policy(lctx, op, on_off);
+    }
+
+    if (!params.reasoning_effort.empty() &&
+            !llama_set_reasoning_effort(lctx, 0, params.reasoning_effort.c_str())) {
+        fprintf(stderr, "%s: error: unsupported reasoning effort '%s'\n", __func__, params.reasoning_effort.c_str());
+        llama_free(lctx);
+        return nullptr;
+    }
+
+    if (!params.control_vectors.empty()) {
+        LOG("================ Control vectors are being used to affect the model output!\n");
+        const int32_t layer_start = params.control_vector_layer_start <= 0 ? 1 : params.control_vector_layer_start;
+        const int32_t layer_end   = params.control_vector_layer_end   <= 0 ? llama_n_layer(model) : params.control_vector_layer_end;
+
+        const auto cvec = llama_control_vector_load(params.control_vectors);
+        if (cvec.n_embd == -1) {
+            fprintf(stderr, "%s: error: failed to load control vectors\n", __func__);
+            llama_free(lctx);
+            return nullptr;
+        }
+
+        const int err = llama_control_vector_apply(lctx,
+                                                   cvec.data.data(),
+                                                   cvec.data.size(),
+                                                   cvec.n_embd,
+                                                   layer_start,
+                                                   layer_end);
+        if (err) {
+            fprintf(stderr, "%s: error: failed to apply control vectors\n", __func__);
+            llama_free(lctx);
+            return nullptr;
+        }
+    }
+
+    return lctx;
+}
+
 struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     llama_init_result iparams;
 #ifdef GGML_NUMA_SHARD
@@ -5876,11 +5930,9 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         return iparams;
     }
 
-    auto cparams = common_context_params_to_llama(params);
-
     const int32_t orig_n_batch  = params.n_batch;
     const int32_t orig_n_ubatch = params.n_ubatch;
-    llama_context * lctx = llama_init_from_model(model, cparams);
+    llama_context * lctx = common_create_context(model, params);
     if (lctx == NULL && common_oom_recovery_enabled(params)) {
         // Retry with smaller batch sizes so the compute buffers need less GPU memory.
         for (int attempt = 0; attempt < 128 && lctx == NULL; ++attempt) {
@@ -5893,8 +5945,7 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
             if (next_ubatch > 0) params.n_ubatch = next_ubatch;
             fprintf(stderr, "%s: context creation failed, retrying with n_batch=%d n_ubatch=%d\n",
                     __func__, params.n_batch, params.n_ubatch);
-            cparams = common_context_params_to_llama(params);
-            lctx = llama_init_from_model(model, cparams);
+            lctx = common_create_context(model, params);
         }
     }
     if (lctx == NULL) {
@@ -5906,43 +5957,6 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     // opt-in pinning: -cm/-cr, or -ca resolved at parse into params.cpu_affinity
     common_cpu_affinity_apply(lctx, params.cpu_affinity, __func__);
-
-    for (auto [op, on_off] : params.offload_policy) {
-        llama_set_offload_policy(lctx, op, on_off);
-    }
-
-    if (!params.reasoning_effort.empty() &&
-            !llama_set_reasoning_effort(lctx, 0, params.reasoning_effort.c_str())) {
-        fprintf(stderr, "%s: error: unsupported reasoning effort '%s'\n", __func__, params.reasoning_effort.c_str());
-        llama_free(lctx);
-        llama_free_model(model);
-        return iparams;
-    }
-
-    if (!params.control_vectors.empty()) {
-        LOG("================ Control vectors are being used to affect the model output!\n");
-        if (params.control_vector_layer_start <= 0) params.control_vector_layer_start = 1;
-        if (params.control_vector_layer_end   <= 0) params.control_vector_layer_end   = llama_n_layer(model);
-
-        const auto cvec = llama_control_vector_load(params.control_vectors);
-        if (cvec.n_embd == -1) {
-            llama_free(lctx);
-            llama_free_model(model);
-            return iparams;
-        }
-
-        int err = llama_control_vector_apply(lctx,
-                                             cvec.data.data(),
-                                             cvec.data.size(),
-                                             cvec.n_embd,
-                                             params.control_vector_layer_start,
-                                             params.control_vector_layer_end);
-        if (err) {
-            llama_free(lctx);
-            llama_free_model(model);
-            return iparams;
-        }
-    }
 
     // load and optionally apply lora adapters
     for (auto & la : params.lora_adapters) {
@@ -7587,6 +7601,9 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "antislop_coding: %f # default: 0.0\n", sparams.antislop_coding);
     fprintf(stream, "ppl_output_type: %d # default: 0\n", params.ppl_output_type);
     fprintf(stream, "ppl_stride: %d # default: 0\n", params.ppl_stride);
+    for (const auto & spec : params.ppl_run_params) {
+        fprintf(stream, "ppl_run_params: %s\n", spec.c_str());
+    }
     fprintf(stream, "presence_penalty: %f # default: 0.0\n", sparams.penalty_present);
     yaml_dump_string_multiline(stream, "prompt", params.prompt.c_str());
     fprintf(stream, "prompt_cache: %s\n", params.path_prompt_cache.c_str());
