@@ -6442,6 +6442,10 @@ static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_c
 
 static bool maintain_cuda_graph(ggml_backend_cuda_context * cuda_ctx, bool cuda_graph_update_required) {
     auto graph = cuda_ctx->cur_graph;
+    if (graph->instance != nullptr && cuda_graph_update_required) { // Re-instantiate when graph was rebuilt
+        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
+        graph->instance = nullptr;
+    }
     if (graph->instance == nullptr) { // Create executable graph from captured graph.
         cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
         if (err != cudaSuccess) {
@@ -6459,11 +6463,7 @@ static bool maintain_cuda_graph(ggml_backend_cuda_context * cuda_ctx, bool cuda_
             return false;
         }
     }
-    if (cuda_graph_update_required) { // Update graph executable
-        if (!update_cuda_graph_executable(cuda_ctx, graph)) {
-            return false;
-        }
-    }
+
     // Launch graph
     cudaError_t launch_err = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
     if (launch_err != cudaSuccess) {
