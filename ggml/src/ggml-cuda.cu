@@ -6532,10 +6532,6 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
     // TODO
     [[maybe_unused]] const bool integrated = false; //ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
-#ifdef USE_CUDA_GRAPH
-    auto graph = use_cuda_graph ? cuda_ctx->cur_graph : nullptr;
-#endif
-
 #if IK_PRINT_TIMING
     printf("======================== %s: graph with %d nodes on device %d. time = %ld\n", __func__, cgraph->n_nodes, cuda_ctx->device, ggml_time_us());
 #endif
@@ -6545,7 +6541,7 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
         if (!use_cuda_graph || cuda_graph_update_required) {
 
 #ifdef USE_CUDA_GRAPH
-            if (use_cuda_graph) graph->indirect_copy.assign(cgraph->n_nodes, false);
+            if (use_cuda_graph) cuda_ctx->cur_graph->indirect_copy.assign(cgraph->n_nodes, false);
 #endif
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -6557,12 +6553,12 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 }
 #ifdef USE_CUDA_GRAPH
                 const int first = i;
-                const int copy_index = use_cuda_graph ? graph->graph_cpynode_index : -1;
+                const int copy_index = use_cuda_graph ? cuda_ctx->cur_graph->graph_cpynode_index : -1;
 #endif
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node, cgraph, i);
 #ifdef USE_CUDA_GRAPH
-                if (use_cuda_graph && node->op == GGML_OP_CPY && graph->graph_cpynode_index > copy_index) {
-                    for (int j = first; j <= i; ++j) graph->indirect_copy[j] = cgraph->nodes[j]->op == GGML_OP_CPY;
+                if (use_cuda_graph && node->op == GGML_OP_CPY && cuda_ctx->cur_graph->graph_cpynode_index > copy_index) {
+                    for (int j = first; j <= i; ++j) cuda_ctx->cur_graph->indirect_copy[j] = cgraph->nodes[j]->op == GGML_OP_CPY;
                 }
 #endif
                 if (!ok) {
@@ -6574,11 +6570,11 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
         }
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            if (graph->graph != nullptr) {
-                if (cudaGraphDestroy(graph->graph) != cudaSuccess) {
+            if (cuda_ctx->cur_graph->graph != nullptr) {
+                if (cudaGraphDestroy(cuda_ctx->cur_graph->graph) != cudaSuccess) {
                     cudaGetLastError();
                 }
-                graph->graph = nullptr;
+                cuda_ctx->cur_graph->graph = nullptr;
             }
 
             cudaGraph_t captured = nullptr;
@@ -6588,7 +6584,7 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 if (captured != nullptr) {
                     cudaGraphDestroy(captured);
                 }
-                graph->graph = nullptr;
+                cuda_ctx->cur_graph->graph = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(ggml_cuda_lock);
                     if (--ggml_cuda_lock_counter == 0) {
@@ -6603,7 +6599,7 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 }
                 CUDA_CHECK(end_err);
             }
-            graph->graph = captured;
+            cuda_ctx->cur_graph->graph = captured;
             graph_evaluated_or_captured = true; // CUDA graph has been captured
 
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);
@@ -6620,7 +6616,7 @@ static bool evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
 #ifdef USE_CUDA_GRAPH
     if (use_cuda_graph) {
         if (!maintain_cuda_graph(cuda_ctx, cuda_graph_update_required)) {
-            evaluate_graph_directly(cuda_ctx, cgraph, graph);
+            evaluate_graph_directly(cuda_ctx, cgraph, cuda_ctx->cur_graph);
         }
     }
 #endif  // USE_CUDA_GRAPH
