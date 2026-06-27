@@ -6374,7 +6374,9 @@ static bool update_cuda_graph_executable(ggml_backend_cuda_context * cuda_ctx, g
 #endif // CUDART_VERSION >= 12000
 
     if (stat == cudaErrorGraphExecUpdateFailure) {
-        GGML_CUDA_LOG_WARN("%s: CUDA graph update failed, re-instantiating\n", __func__);
+#ifndef NDEBUG
+        GGML_CUDA_LOG_DEBUG("%s: CUDA graph update failed\n", __func__);
+#endif
 
         // The pre-existing graph exec cannot be updated due to violated constraints
         // so instead clear error and re-instantiate
@@ -6442,10 +6444,6 @@ static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_c
 
 static bool maintain_cuda_graph(ggml_backend_cuda_context * cuda_ctx, bool cuda_graph_update_required) {
     auto graph = cuda_ctx->cur_graph;
-    if (graph->instance != nullptr && cuda_graph_update_required) { // Re-instantiate when graph was rebuilt
-        CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
-        graph->instance = nullptr;
-    }
     if (graph->instance == nullptr) { // Create executable graph from captured graph.
         cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
         if (err != cudaSuccess) {
@@ -6460,6 +6458,13 @@ static bool maintain_cuda_graph(ggml_backend_cuda_context * cuda_ctx, bool cuda_
                 cudaGraphDestroy(graph->graph);
                 graph->graph = nullptr;
             }
+            return false;
+        }
+    } else if (cuda_graph_update_required) { // Update executable when graph was rebuilt
+        // cudaGraphExecUpdate is faster than destroy+reinstantiate when only
+        // data pointers changed (common TG case). Falls back to full re-instantiate
+        // when topology changes prevent an in-place update.
+        if (!update_cuda_graph_executable(cuda_ctx, graph)) {
             return false;
         }
     }
