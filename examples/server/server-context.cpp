@@ -1241,7 +1241,7 @@ server_slot* server_context::get_available_slot(const server_task& task) {
         }
         slot_set_lora(*ret, task.lora);
         // has prompts saved earlier to load
-        if (prompt_cache && !prompt_cache->states.empty()) {
+        if (prompt_cache && !prompt_cache->states.empty() && cache_token_size >= cache_ram_n_min) {
             const int64_t t_start = ggml_time_us();
             copy_data_to_cached_prompt(tokens, *ret);
 
