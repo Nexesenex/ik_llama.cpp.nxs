@@ -26,6 +26,8 @@
 // scratch buffer for the text history without media positions (the main loop is single-threaded)
 static std::vector<llama_token> spec_text_scratch;
 
+static bool is_multiple_of_eight(int32_t n);
+
 // DFlash/DSpark (draft model family) and MTP stages work with multimodal
 static bool server_speculative_multimodal_supported(const common_params_speculative & params) {
     const auto stages = params.get_resolved_stages();
@@ -2065,6 +2067,17 @@ bool server_context::l_s_w_t(server_slot& slot, server_task& task) {
         if (params_base.ctx_shift) {
             params_base.ctx_shift = false;
             LOG_WARNING("%s\n", "ctx_shift is not supported by recurrent model, it will be disabled");
+        }
+        // Safety check for progressive interval mode: ctx_checkpoints_n must be a multiple of eight
+        if (params_base.ctx_checkpoints_interval_progressive) {
+            if (!is_multiple_of_eight(params_base.ctx_checkpoints_n)) {
+                LLAMA_LOG_WARN("--ctx-checkpoints-interval-progressive requires --ctx-checkpoints N to be a multiple of eight (got %d). Disabling progressive mode.\n",
+                    params_base.ctx_checkpoints_n);
+                params_base.ctx_checkpoints_interval_progressive = false;
+            } else {
+                LLAMA_LOG_INFO("--ctx-checkpoints-interval-progressive enabled with --ctx-checkpoints %d (multiple of eight).\n",
+                    params_base.ctx_checkpoints_n);
+            }
         }
     }
     if (llama_model_is_split_mode_graph(llama_get_model(slot.ctx))) {
@@ -4611,6 +4624,10 @@ static bool verify_restored_checkpoint(
     return true;
 }
 
+static bool is_multiple_of_eight(int32_t n) {
+    return n > 0 && n % 8 == 0;
+}
+
 void server_context::create_checkpoint_at_interval(server_slot & slot) {
     if (!this->params_base.do_checkpoint) {
         return;
@@ -4618,15 +4635,43 @@ void server_context::create_checkpoint_at_interval(server_slot & slot) {
     if (this->params_base.ctx_checkpoints_interval <= 0) {
         return;
     }
+    int32_t interval = this->params_base.ctx_checkpoints_interval;
+
+    // Progressive interval: scale based on which eighth of checkpoints we're in
+    if (this->params_base.ctx_checkpoints_interval_progressive && interval > 0) {
+        const size_t n_checkpoints = slot.server_cached_prompt.checkpoints.size();
+        const size_t n_max = (size_t)params_base.ctx_checkpoints_n;
+        const size_t eighth = n_max / 8;
+
+        if (n_checkpoints < eighth) {
+            interval = std::max(1, interval * 50 / 100);
+        } else if (n_checkpoints < eighth * 2) {
+            interval = std::max(1, interval * 75 / 100);
+        } else if (n_checkpoints < eighth * 3) {
+            // 100% - normal interval
+        } else if (n_checkpoints < eighth * 4) {
+            // 100% - normal interval
+        } else if (n_checkpoints < eighth * 5) {
+            // 100% - normal interval
+        } else if (n_checkpoints < eighth * 6) {
+            // 100% - normal interval
+        } else if (n_checkpoints < eighth * 7) {
+            interval = interval * 125 / 100;
+        } else {
+            interval = interval * 150 / 100;
+        }
+    }
+
     // a token is given the next position of cache_tokens when it is cached (after the system prompt's,
     // if there is one), so the cache holds no position past pos_last: while pos_last is short of the
     // next checkpoint none can be due, and the scan of the cache is skipped
     const llama_pos pos_last = (llama_pos)system_tokens.size() + slot.cache_tokens.pos_next() - 1;
-    if (pos_last < slot.checkpoint_pos + this->params_base.ctx_checkpoints_interval) {
+    if (pos_last < slot.checkpoint_pos + interval) {
         return;
     }
     auto pos = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
-    if (slot.checkpoint_pos + this->params_base.ctx_checkpoints_interval <= pos) {
+
+    if (slot.checkpoint_pos + interval <= pos) {
         create_checkpoint(slot);
     }
 }
@@ -4966,6 +5011,11 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
 
     // no need to create checkpoints that are too close together
     do_checkpoint = do_checkpoint && (slot.server_cached_prompt.checkpoints.empty() || slot.cache_tokens.n_tokens() > slot.server_cached_prompt.checkpoints.back().n_tokens);
+
+    // enforce a minimum pos_max gap from the last checkpoint
+    if (do_checkpoint && params_base.ctx_checkpoints_minimal_interval > 0 && !slot.server_cached_prompt.checkpoints.empty()) {
+        do_checkpoint = do_checkpoint && (pos_max >= slot.server_cached_prompt.checkpoints.back().pos_max + params_base.ctx_checkpoints_minimal_interval);
+    }
 
     if (do_checkpoint) {
         const int64_t t_start = ggml_time_us();
