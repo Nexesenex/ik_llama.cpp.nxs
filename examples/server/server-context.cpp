@@ -4836,12 +4836,51 @@ static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_varianc
     return candidates[best_idx];
 }
 
+static std::list<server_prompt_checkpoint>::iterator evict_checkpoint_by_streamlined(
+        std::list<server_prompt_checkpoint> & ckpts, bool resident_only, bool keep_prompt_end) {
+    auto candidates = eviction_candidates(ckpts, resident_only, keep_prompt_end);
+    if (candidates.empty()) {
+        return ckpts.end();
+    }
+    if (candidates.size() < 3) {
+        return candidates.front();
+    } else if (candidates.size() == 3) {
+        return candidates[1];
+    }
+    std::vector<int64_t> tokens;
+    tokens.reserve(candidates.size());
+    for (const auto & ckpt : candidates) {
+        tokens.push_back(int64_t(ckpt->pos_max));
+    }
+    // Evict the interior checkpoint in the tightest cluster:
+    // find the one with the smallest gap to either neighbor.
+    // This keeps coverage wide by clearing out dense pairs.
+    size_t best_idx = 1;
+    const size_t n = tokens.size();
+    int64_t l = tokens[1] - tokens[0];
+    int64_t r = tokens[2] - tokens[1];
+    int64_t best_gap = l < r ? l : r;
+    for (size_t i = 2; i < n - 1; i++) {
+        l = tokens[i] - tokens[i - 1];
+        r = tokens[i + 1] - tokens[i];
+        int64_t adj = l < r ? l : r;
+        if (adj < best_gap) {
+            best_gap = adj;
+            best_idx = i;
+        }
+    }
+    return candidates[best_idx];
+}
+
 // avoid evicting prompt-end if possible
 static std::list<server_prompt_checkpoint>::iterator select_checkpoint_victim(
-        std::list<server_prompt_checkpoint> & ckpts, bool use_variance, bool resident_only) {
+        std::list<server_prompt_checkpoint> & ckpts, common_checkpoint_eviction eviction, bool resident_only) {
     auto pick = [&](bool keep_prompt_end) {
-        if (use_variance) {
+        if (eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE) {
             return evict_checkpoint_by_variance(ckpts, resident_only, keep_prompt_end);
+        }
+        if (eviction == COMMON_CHECKPOINT_EVICTION_STREAMLINED) {
+            return evict_checkpoint_by_streamlined(ckpts, resident_only, keep_prompt_end);
         }
         for (auto it = ckpts.begin(); it != ckpts.end(); ++it) {
             if (resident_only && it->data.empty()) {
@@ -4893,9 +4932,12 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
     const bool is_lcp = eviction == COMMON_CHECKPOINT_EVICTION_LCP;
     const bool use_variance = eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE ||
                               (is_lcp && cap_total >= 4);
+    const common_checkpoint_eviction effective_eviction = use_variance
+        ? COMMON_CHECKPOINT_EVICTION_VARIANCE
+        : eviction;
     if (!dir.empty() && ram_live >= 0) {
         while ((int) count_resident_ckpts(ckpts) > ram_live) {
-            auto it = select_checkpoint_victim(ckpts, use_variance, true);
+            auto it = select_checkpoint_victim(ckpts, effective_eviction, true);
             if (it == ckpts.end()) {
                 break; // every entry is already on disk
             }
@@ -4906,7 +4948,7 @@ static void enforce_checkpoint_memory(server_slot & slot, int cap_total, int ram
         }
     }
     while ((int) ckpts.size() > cap_total && cap_total >= 0 && !ckpts.empty()) {
-        auto it = select_checkpoint_victim(ckpts, use_variance, false);
+        auto it = select_checkpoint_victim(ckpts, effective_eviction, false);
         if (it == ckpts.end()) {
             break;
         }
@@ -4981,7 +5023,7 @@ bool server_context::create_checkpoint(server_slot & slot, bool prompt_end) {
                     it = it_root;
                 }
             } else {
-                it = select_checkpoint_victim(ckpts, params_base.ctx_checkpoint_eviction == COMMON_CHECKPOINT_EVICTION_VARIANCE, false);
+                it = select_checkpoint_victim(ckpts, params_base.ctx_checkpoint_eviction, false);
             }
             if (it == slot.server_cached_prompt.checkpoints.end()) {
                 break;
