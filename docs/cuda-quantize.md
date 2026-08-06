@@ -55,8 +55,8 @@ tensors never hit this (proven by e2e SHAs).
 
 `llama_model_quantize_params` gains `cuda_quantize` (default false) and
 `cuda_device` (default 0); CLI `--cuda-quantize` plus `--cuda-device N`
-(alias `--device N`). `do_quantize()` calls the single entry (symmetric
-Q4_0 stays on CPU); nonzero output is validated (`ggml_validate_row_data`),
+(alias `--device N`). `do_quantize()` calls the single entry (`--symmetric-q40`
+keeps Q4_0 on the CPU); nonzero output is validated (`ggml_validate_row_data`),
 zero falls back to `ggml_quantize_chunk`. Non-CUDA builds warn and ignore.
 
 ## 5. Validation (`examples/unit_test_cuda`)

@@ -1226,6 +1226,17 @@ static size_t do_quantize_cuda_quantize_split(const ggml_tensor * tensor, ggml_t
 }
 #endif
 
+#ifdef GGML_USE_CUDA
+// Q4_0's CUDA kernel is asymmetric; --symmetric-q40 switches the CPU to the
+// symmetric [-7,7] ref, so keep Q4_0 on the CPU in that mode. Every other
+// supported type (including Q4_0 with an imatrix) has a matching CUDA path;
+// types the dispatcher does not support fall back when it returns 0.
+static bool cuda_quantize_eligible(ggml_type new_type, const llama_model_quantize_params * params) {
+    return new_type != GGML_TYPE_Q4_0 ||
+        !(params->user_data && static_cast<const quantize_user_data *>(params->user_data)->symmetric_q4_0);
+}
+#endif
+
 static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_type, const float * f32_data, char * new_data,
         const float * imatrix, std::vector<std::thread> & workers, size_t & new_size, int chunk_size_multiplier,
         const llama_model_quantize_params * params) {
@@ -1238,7 +1249,7 @@ static void do_quantize(int nthread, const ggml_tensor * tensor, ggml_type new_t
                 ggml_type_name(new_type), tensor->name));
     }
 #ifdef GGML_USE_CUDA
-    if (params->cuda_quantize) {
+    if (params->cuda_quantize && cuda_quantize_eligible(new_type, params)) {
         // ne[3] > 1 stays on CPU (unthreaded 4th dim).
         if (tensor->ne[3] <= 1) {
             if (params->cuda_quantize_n_devices > 0) {
