@@ -107,6 +107,9 @@ static void ref_pack_q6_0(const uint8_t * L, uint8_t * qs, uint8_t * qh) {
     }
 }
 
+// Host port of ggml_compute_fp32_to_fp16's bit twiddle (defined below).
+static uint16_t fp32_to_fp16_ggml_host(float f);
+
 // REF quantize_row_q8_0_ref (ggml-quants.c); weighted OLS (w=v*v) + Q8_0 fudge,
 // stored scale only.
 static void ref_quantize_q8_0(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
@@ -142,11 +145,50 @@ static void ref_quantize_q8_0(void * dst, const float * src, int64_t nrows, int6
     }
 }
 
-// Q8_0 ignores imatrix on the CPU (quantize_q8_0): ref routes to plain.
-static void ref_quantize_q8_0_imatrix_plain(void * dst, const float * src, int64_t nrows, int64_t n_per_row,
+// Local copy of quantize_row_q8_0_impl (ggml-quants.c): weighted least-squares
+// scale refinement over the plain signed-8-bit roundf codes (Q8_0 cannot use
+// make_qx_quants). Fudge scales the stored d only; codes use the un-fudged d0.
+static void ref_quantize_q8_0_imatrix(void * dst, const float * src, int64_t nrows, int64_t n_per_row,
         const float * imatrix) {
-    (void) imatrix;
-    ref_quantize_q8_0(dst, src, nrows, n_per_row);
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q8_0);
+    for (int64_t irow = 0; irow < nrows; ++irow) {
+        const float * x = src + irow*n_per_row;
+        block_q8_0 * y = (block_q8_0 *)dst + irow*(n_per_row/QK8_0);
+
+        float sum_x2 = 0;
+        for (int64_t j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
+        const float sigma2 = sum_x2/n_per_row;
+
+        float weight[QK8_0];
+        const int64_t nb = n_per_row/QK8_0;
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const float * xb = x + QK8_0*ib;
+            const float * qw = imatrix + QK8_0*ib;
+            for (int j = 0; j < QK8_0; ++j) weight[j] = qw[j]*sqrtf(sigma2 + xb[j]*xb[j]);
+
+            float amax = 0.0f;
+            for (int j = 0; j < QK8_0; ++j) {
+                const float av = fabsf(xb[j]);
+                amax = amax > av ? amax : av; // MAX() from the ref
+            }
+
+            const float d0  = amax/127.0f;
+            const float id0 = d0 ? 1.0f/d0 : 0.0f;
+
+            float sumqx = 0, sumq2 = 0;
+            for (int j = 0; j < QK8_0; ++j) {
+                const float v = xb[j];
+                const int8_t q = (int8_t)roundf(v*id0);
+                const float qf = (float)q;
+                y[ib].qs[j] = q;
+                sumqx += weight[j]*qf*v;
+                sumq2 += weight[j]*qf*qf;
+            }
+            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(sumq2 > 0.0f
+                    ? fudge*sumqx/sumq2
+                    : fudge*d0);
+        }
+    }
 }
 
 // Local copy of quantize_row_q4_0_ref (ggml-quants.c): weighted OLS (w=v*v),
@@ -1735,7 +1777,7 @@ int main(int argc, char ** argv) {
         { "q8_0", GGML_TYPE_Q8_0, QK8_0, sizeof(block_q8_0), cuda_plain<GGML_TYPE_Q8_0>, ref_quantize_q8_0,
                 false, nullptr, nullptr },
         { "q8_0-imatrix", GGML_TYPE_Q8_0, QK8_0, sizeof(block_q8_0), cuda_plain<GGML_TYPE_Q8_0>, ref_quantize_q8_0,
-                true, cuda_imatrix<GGML_TYPE_Q8_0>, ref_quantize_q8_0_imatrix_plain, false },
+                true, cuda_imatrix<GGML_TYPE_Q8_0>, ref_quantize_q8_0_imatrix, true },
         { "q6_0", GGML_TYPE_Q6_0, QK6_0, sizeof(block_q6_0), cuda_plain<GGML_TYPE_Q6_0>, ref_quantize_q6_0,
                 false, nullptr, nullptr, true }, // OLS can yield NaN scale on degenerate blocks (payload is vendor-defined)
         { "q6_0-imatrix", GGML_TYPE_Q6_0, QK6_0, sizeof(block_q6_0), cuda_plain<GGML_TYPE_Q6_0>, ref_quantize_q6_0,

@@ -8,7 +8,7 @@
 // the shared helpers (qleg-encoder.cuh) used by qk-encoder.cu and iq-encoder.cu.
 // Family entry ggml_cuda_quantize_qleg(), routed from kt-encoder.cu like Joel's KS entry.
 // All plain encoders replay the CPU weighted-OLS refs in one thread per block;
-// Q8_0 uses its own fudge factor and ignores imatrix.
+// Q8_0 uses its own fudge factor and a weighted-LS imatrix path.
 
 #include "qleg-encoder.cuh"
 
@@ -317,6 +317,50 @@ static __global__ void quantize_q4_1_kernel(
                     : __fmul_rn(fudge, d))),
                               __ushort_as_half(fp32_to_fp16_ggml(min)));
     pack_q4_nibbles_device(L, y[ib].qs);
+}
+
+// --- Q8_0 imatrix (weighted LS over plain signed codes; w=qw*sqrt(sigma2+x*x)) ---
+static __global__ void quantize_q8_0_imatrix_kernel(
+        const float * __restrict__ x, const float * __restrict__ qw, const float * __restrict__ sigma2,
+        void * __restrict__ vy, const int64_t base, const int64_t nblocks, const int32_t blocks_per_row,
+        const float fudge) {
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
+    }
+    const int64_t gb = base + ib;
+    const float * xb = x + ib*QK8_0;
+    const float * qb = qw + (int32_t)(gb % blocks_per_row)*QK8_0;
+    const float s2   = sigma2[gb / blocks_per_row];
+
+    float weight[QK8_0];
+    imatrix_weights_device(xb, qb, s2, weight, QK8_0);
+
+    // MAX() scan from quantize_row_q8_0_impl (NaN-propagating, unlike fmaxf).
+    float amax = 0.0f;
+    for (int j = 0; j < QK8_0; ++j) {
+        const float av = fabsf(xb[j]);
+        amax = amax > av ? amax : av;
+    }
+    const float d0  = __fdiv_rn(amax, 127.0f);
+    const float id0 = d0 ? __fdiv_rn(1.0f, d0) : 0.0f;
+
+    block_q8_0 * y = (block_q8_0 *)vy;
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK8_0; ++j) {
+        const float v = xb[j];
+        const int8_t q = (int8_t) roundf(__fmul_rn(v, id0));
+        const float qf = (float)q;
+        y[ib].qs[j] = q;
+        sumqx = __fadd_rn(sumqx, __fmul_rn(__fmul_rn(weight[j], qf), v));
+        sumq2 = __fadd_rn(sumq2, __fmul_rn(__fmul_rn(weight[j], qf), qf));
+    }
+
+    // Fudge scales the stored d only; codes stay based on the un-fudged d0.
+    // CPU evaluates fudge*sumqx/sumq2 as (fudge*sumqx)/sumq2.
+    y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+            ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)
+            : __fmul_rn(fudge, d0)));
 }
 
 // --- Removable Q4_0 imatrix kernel (one thread/block; base keeps chunk indexing exact) ---
@@ -685,14 +729,14 @@ static size_t ggml_cuda_quantize_q6_0(const float * src, void * dst, int64_t nro
             quantize_q6_0_ols_kernel, "q6_0", ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0), 256);
 }
 
-// Q8_0 imatrix routes to plain (CPU ignores imatrix).
+// --- Q8_0 imatrix (weighted LS, not make_qx; row sigma2 in CPU order) ---
 static size_t ggml_cuda_quantize_q8_0_imatrix(const float * src, void * dst, int64_t nrows, int64_t n_per_row,
         const float * imatrix) {
-    (void) imatrix; // CPU ignores it; match exactly
-    return ggml_cuda_quantize_q8_0(src, dst, nrows, n_per_row);
+    return ggml_cuda_quantize_imatrix_generic(src, dst, nrows, n_per_row, imatrix, QK8_0, sizeof(block_q8_0),
+            quantize_q8_0_imatrix_kernel, "q8_0_imatrix", ggml_get_quantize_fudge_factor(GGML_TYPE_Q8_0), false);
 }
 
-// Family entry: plain or imatrix driver per slice (Q8_0 ignores imatrix like CPU).
+// Family entry: plain or imatrix driver per slice (Q8_0 uses weighted LS with an imatrix).
 size_t ggml_cuda_quantize_qleg(int device, ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
         const float * imatrix) {
     (void) device; // ambient device selected by the dispatcher
@@ -705,7 +749,8 @@ size_t ggml_cuda_quantize_qleg(int device, ggml_type type, const float * src, vo
         const float * s_im = imatrix ? imatrix + s*n_per_row : nullptr;
         size_t nb = 0;
         switch (type) {
-            case GGML_TYPE_Q8_0: nb = ggml_cuda_quantize_q8_0(s_src, s_dst, nrows, n_per_row); break;
+            case GGML_TYPE_Q8_0: nb = s_im ? ggml_cuda_quantize_q8_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
+                                           : ggml_cuda_quantize_q8_0(s_src, s_dst, nrows, n_per_row); break;
             case GGML_TYPE_Q6_0: nb = s_im ? ggml_cuda_quantize_q6_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
                                            : ggml_cuda_quantize_q6_0(s_src, s_dst, nrows, n_per_row); break;
             case GGML_TYPE_Q5_0: nb = s_im ? ggml_cuda_quantize_q5_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)

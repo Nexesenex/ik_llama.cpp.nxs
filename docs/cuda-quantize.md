@@ -23,7 +23,7 @@ single-threaded in exact CPU order with RN intrinsics (float and double).
 
 | Type | Plain (no imatrix) | With imatrix | Fudge |
 |------|--------------------|--------------|-------|
-| Q8_0 | max/\|x\|, `d=amax/127`, `roundf(x*id)` | ignored (CPU ignores it; CUDA routes to plain) | Q6_0 quirk (`ggml-quants.c:915`) |
+| Q8_0 | max/\|x\|, `d=amax/127`, `roundf(x*id)` | weighted LS over the plain codes, `d=sumqx/sumq2`, `w=qw*sqrt(sigma2+x*x)` | yes (`GGML_TYPE_Q8_0`) |
 | Q6_0 | OLS `make_qx` (w=x*x) — no plain path on CPU | OLS `make_qx` (w=qw*sqrt) | yes |
 | Q5_0 | argmax signed-max, `d=max/-16`, `MIN(31,(int8_t)(x*id+16.5))`, qh bitmap | OLS `make_qx` (nmax=16) | yes |
 | Q4_0 | argmax signed-max, `d=max/-8`, `MIN(15,(int8_t)(x*id+8.5))` | OLS `make_qx` (nmax=8) | yes |
@@ -61,7 +61,7 @@ zero falls back to `ggml_quantize_chunk`. Non-CUDA builds warn and ignore.
 
 ## 5. Validation (`examples/unit_test_cuda`)
 
-16 specs (plain+imatrix per type) compare GPU vs `ggml_quantize_chunk` vs
+40 specs (plain+imatrix per type) compare GPU vs `ggml_quantize_chunk` vs
 local refs on identical input: random-uniform, weight-like, edge-cases
 (zeros, outlier, ±max, .5 ties, denormals, huge/tiny, mixed signs),
 q5/q6-boundary fills, >1M-block chunk loop, `ne[2]` slice reproduction.
