@@ -315,7 +315,7 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
         const llama_model_kv_override * param_overrides_p,
         const llama_model_tensor_buft_override * param_tensor_buft_overrides_p,
         const std::string & ngram_fname, llama_nvfp4_precision nvfp4_precision, llama_fp8_precision fp8_precision,
-        const size_t * tensor_ids) {
+        const size_t * tensor_ids, bool skip_missing_splits) {
     int trace = 0;
     if (getenv("LLAMA_TRACE")) {
         trace = atoi(getenv("LLAMA_TRACE"));
@@ -409,6 +409,7 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
     split_to_file_idx[0] = 0;
     uint16_t n_split = 0;
     get_key(llm_kv(LLM_KV_SPLIT_COUNT), n_split, false);
+    n_split_total = std::max<uint16_t>(n_split, 1);
 
     // A separate GGUF with the model's n-gram tables (per-layer token embedding, Engram).
     // If it is a shard of this split (same split.count), it is loaded as shard split.no
@@ -464,6 +465,18 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
                 ngram_file_idx = idx;
                 files.emplace_back(new llama_file(ngram_fname.c_str(), "rb"));
             } else {
+                if (skip_missing_splits) {
+                    // tolerate missing split files: the tensors they hold are expected
+                    // to already exist quantized in the destination (partial-requant)
+                    try {
+                        files.emplace_back(new llama_file(split_path, "rb"));
+                    } catch (const std::exception &) {
+                        LLAMA_LOG_INFO("%s: split file %s not found, skipping\n", __func__, split_path);
+                        return;
+                    }
+                } else {
+                    files.emplace_back(new llama_file(split_path, "rb"));
+                }
                 struct gguf_init_params split_params = {
                     /*.no_alloc = */ true,
                     /*.ctx      = */ &ctx,
@@ -472,7 +485,6 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
                 if (!ctx_gguf) {
                     throw std::runtime_error(format("%s: failed to load GGUF split from %s\n", __func__, split_path));
                 }
-                files.emplace_back(new llama_file(split_path, "rb"));
             }
             split_to_file_idx[idx] = files.size() - 1;
             contexts.emplace_back(ctx);
@@ -498,11 +510,12 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
         }
 
         get_key(llm_kv(LLM_KV_SPLIT_TENSORS_COUNT), n_tensors);
+        n_tensors_total = n_tensors;
 
         // sanity check
-        // only enforced when all split files are loaded (tensor_ids == nullptr):
-        // a partial load via tensor_ids is expected to find fewer tensors
-        if (tensor_ids == nullptr) {
+        // only enforced when all split files are loaded (tensor_ids == nullptr and no missing splits):
+        // a partial load via tensor_ids or skip_missing_splits is expected to find fewer tensors
+        if (tensor_ids == nullptr && !skip_missing_splits) {
             const int n_tensors_loaded = (int) weights.size();
             if (n_tensors != n_tensors_loaded) {
                 throw std::runtime_error(format("corrupted model: %d tensors expected but %d found", n_tensors, n_tensors_loaded));
@@ -578,6 +591,10 @@ llama_model_loader::llama_model_loader(const std::string & fname, int ncmoe, boo
 
     n_kv      = gguf_get_n_kv(meta);
     n_tensors = weights.size();
+    if (n_tensors_total <= 0) {
+        // non-split models (or metadata without SPLIT_TENSORS_COUNT)
+        n_tensors_total = n_tensors;
+    }
 
     fver = (enum llama_fver) gguf_get_version(meta);
 
@@ -896,6 +913,7 @@ void llama_model_loader::override_tensor_from_file(const char * tensor_name, con
         // old pre-rename name, so the (file, name, gguf) constructor would miss.
         weights.emplace_back(donor_idx, offs, donor_tensor);
         n_tensors = (int) weights.size();
+        n_tensors_total = std::max(n_tensors_total, n_tensors);
         n_bytes += nbytes;
         // n_elements counts elements for logging; donor dims must match the
         // expected shape (checked later in check_tensor_dims), so just add them.

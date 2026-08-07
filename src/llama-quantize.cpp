@@ -1625,13 +1625,16 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         auto v = (std::vector<llama_model_kv_override>*)params->kv_overrides;
         kv_overrides = v->data();
     }
-    // When --virtual-map is used, load the reference model (which has ALL tensors) instead of the source
+    // When --virtual-map is used, load the reference model (which has ALL tensors) instead of the source.
+    // With --skip-missing-splits the source split files whose tensors already exist quantized in the
+    // destination are tolerated as missing.
     llama_model_loader ml(
             params->virtual_map ? std::string(params->virtual_map) : fname_inp,
             0, use_mmap, /*check_tensors*/ true, /* repack_tensors */ false,
             /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
             /* defer_experts */ false, kv_overrides, nullptr, std::string(),
-            LLAMA_NVFP4_PRECISION_AUTO, LLAMA_FP8_PRECISION_AUTO, params->virtual_map ? nullptr : tensor_ids);
+            LLAMA_NVFP4_PRECISION_AUTO, LLAMA_FP8_PRECISION_AUTO, params->virtual_map ? nullptr : tensor_ids,
+            params->skip_missing_splits);
     ml.init_mappings(false); // no prefetching
 
     llama_model model;
@@ -1656,7 +1659,8 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
         llama_model_loader src_ml(fname_inp, 0, use_mmap, /*check_tensors*/ true, /* repack_tensors */ false,
                 /* use_thp */ false, /* merge_qkv */ false, /* merge_up_gate_exps */ false,
                 /* defer_experts */ false, /* kv_overrides */ nullptr, /* tensor_buft_overrides */ nullptr,
-                std::string(), LLAMA_NVFP4_PRECISION_AUTO, LLAMA_FP8_PRECISION_AUTO, tensor_ids);
+                std::string(), LLAMA_NVFP4_PRECISION_AUTO, LLAMA_FP8_PRECISION_AUTO, tensor_ids,
+                params->skip_missing_splits);
         src_ml.init_mappings(false);
 
         // read_buf for non-mmap source reading
@@ -2166,16 +2170,24 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
     }
 
     // Set split info if needed
-    // Use the actual output split count (from the loaded tensors)
-    const uint16_t out_split_count = (uint16_t) ctx_outs.size();
+    // Use the original declared split count when part of the source splits are missing
+    // or only a subset is loaded, so the output split files keep the original shard numbering
+    const uint16_t out_split_count = std::max<uint16_t>((uint16_t) ctx_outs.size(), ml.n_split_total);
     if (out_split_count > 1) {
         int n_tensors_out = 0;
         for (auto * ctx : ctx_outs) if (ctx) n_tensors_out += gguf_get_n_tensors(ctx);
+        // A run that writes only part of the source shards (or only the loaded split files)
+        // cannot know how many tensors the complete destination model holds, so keep the
+        // count declared by the source metadata: a rewritten shard must agree with a full
+        // destination. A complete run knows its exact output count, which may include extra
+        // tensors (duplicated output, kept input scales) that the source does not declare.
+        const bool partial_output = params->partial_requant || params->skip_first_shard || tensor_ids != nullptr;
+        const int split_tensor_count = partial_output ? ml.n_tensors_total : n_tensors_out;
         for (size_t i = 0; i < ctx_outs.size(); ++i) {
             if (ctx_outs[i] == NULL) continue;
             gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_NO).c_str(), i);
             gguf_set_val_u16(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str(), out_split_count);
-            gguf_set_val_i32(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), n_tensors_out);
+            gguf_set_val_i32(ctx_outs[i], ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), split_tensor_count);
         }
         // splits written by a run that kept input scales cannot be completed by --partial-requant, which keeps none
         for (int i = params->skip_first_shard ? 1 : 0; params->partial_requant && i < out_split_count; ++i) {
@@ -2186,9 +2198,9 @@ static void llama_model_quantize_internal(const std::string & fname_inp, const s
             const int kid = ctx ? gguf_find_key(ctx, ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str()) : -1;
             const int n_existing = kid >= 0 ? gguf_get_val_i32(ctx, kid) : -1;
             if (ctx) gguf_free(ctx);
-            if (n_existing != n_tensors_out) {
+            if (n_existing != split_tensor_count) {
                 throw std::runtime_error(format("%s has %d tensors in its split set, but this run writes %d; "
-                        "remove the existing splits or run without --partial-requant", split_path, n_existing, n_tensors_out));
+                        "remove the existing splits or run without --partial-requant", split_path, n_existing, split_tensor_count));
             }
         }
     }
