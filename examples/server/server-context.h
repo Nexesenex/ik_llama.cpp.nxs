@@ -363,11 +363,13 @@ struct server_context {
     // cache, context checkpoints and the system prompt KV) after a hot-swap reload.
     void clear_caches_after_reload();
 
+    bool system_prompt_disable(const char * reason);
+
     bool system_prompt_update();
 
     bool system_prompt_supported(const std::string& sys_prompt) const;
     // keep: a slot that has just been launched and must not be released
-    bool system_prompt_set(const std::string& sys_prompt, const server_slot * keep = nullptr);
+    bool system_prompt_set(const std::string& sys_prompt, std::string & why_not, const server_slot * keep = nullptr);
 
     bool process_token(completion_token_output& result, server_slot& slot, bool last = true);
 
