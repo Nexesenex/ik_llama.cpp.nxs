@@ -123,6 +123,11 @@ struct server_slot {
     std::vector<std::vector<float>> allow_biasess;
     size_t allow_idx = 0;
 
+    // disallowlist (always active, wins over allowlist)
+    std::vector<std::tuple<uint32_t, uint32_t, std::string, float>> disallow_rules;
+    std::vector<std::tuple<uint32_t, uint32_t, std::string, float>> disallow_rules_prev;
+    std::vector<bool> disallow_banned;
+
     server_prompt server_cached_prompt;
 
     // LoRA scales of the current task and of the slot's KV cache
