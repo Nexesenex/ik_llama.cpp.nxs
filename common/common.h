@@ -643,6 +643,8 @@ struct gpt_params {
     bool threadpool        = false; // if true, use a persistent threadpool for CPU graph compute (instead of OpenMP fork-join)
     int  tpool_threshold   = 0;     // --tpool [N]: pool batches with n_tokens >= N (default 32, 0 = off)
 
+    float   token_generation_speed_limit = 0.0f; // tokens per second, 0 = disabled (approx, updated every 0.25s)
+
     std::string cache_type_k = "f16"; // KV cache data type for the K
     std::string cache_type_v = "f16"; // KV cache data type for the V
     std::string indexer_cache_type_k = "f16"; // indexer K-cache data type
@@ -791,6 +793,24 @@ struct gpt_params {
     bool dumplog = false;
 };
 
+// token generation speed limiter - approximate, fluid streaming via 0.25s quantum
+struct common_token_rate_limiter {
+    double  tps        = 0.0; // tokens per second, 0 = disabled
+    int64_t t_start_us = 0;
+    int64_t n_tokens   = 0;
+
+    void init(double tps_) {
+        tps = tps_;
+        t_start_us = 0;
+        n_tokens = 0;
+    }
+    void reset() {
+        t_start_us = 0;
+        n_tokens = 0;
+    }
+    // sleep if generation is ahead of the target rate; splits sleeps into 250ms chunks for fluid streaming
+    void consume(int n);
+};
 
 std::pair<int, char**> parse_command_line(const std::string& commandLine);
 void free_command_line(int argc, char** argv);
