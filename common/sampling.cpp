@@ -742,11 +742,6 @@ static llama_token llama_sampling_sample_impl(
     const float   adaptive_target = params.adaptive_target;
     llama_token_data_array & cur_p = ctx_sampling->cur_p;
 
-    const int32_t max_candidates = params.max_candidates;
-    if (max_candidates > 0) {
-        llama_sample_top_k(ctx_main, &cur_p, max_candidates, 1);
-    }
-
     if (ctx_sampling->grammar != NULL && !grammar_first) {
         GGML_ASSERT(!original_logits.empty());
     }
@@ -756,6 +751,13 @@ static llama_token llama_sampling_sample_impl(
     float * logits = llama_get_logits_ith(ctx_main, idx);
     // apply reasoning budget first
     common_reasoning_budget_apply(rbudget, &cur_p);
+
+    // prefilter AFTER grammar: trimming before constraints apply can drop
+    // grammar-legal tokens (leaving zero legal candidates on resample)
+    const int32_t max_candidates = params.max_candidates;
+    if (max_candidates > 0) {
+        llama_sample_top_k(ctx_main, &cur_p, max_candidates, 1);
+    }
 
     // llama_sampler_apply
     if (temp <= 0.0) {
