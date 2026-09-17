@@ -1,4 +1,5 @@
 #include "server-context.h"
+#include "server-sampling.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-task.h"
@@ -1283,6 +1284,7 @@ bool server_context::l_s_w_t(server_slot& slot, server_task& task) {
 
     // Sampling parameter defaults are loaded from the global server context (but individual requests can still override them)
     common_params_sampling default_sparams = params_base.sparams;
+
     // start each request from the defaults so per-request state that is only
     // conditionally overwritten below (logit_bias, elb_params,
     // dry_sequence_breakers, preserved_tokens, ...) cannot leak in from a
