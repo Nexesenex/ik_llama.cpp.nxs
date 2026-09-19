@@ -1863,22 +1863,20 @@ static void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataIn
                 auto s2 = _mm256_sign_epi8(qx[2], qx[2]);
                 auto s3 = _mm256_sign_epi8(qx[3], qx[3]);
                 for (int iy = 0; iy < nrc_y; ++iy) {
+                    auto qy = q8.y[iy][ibl].qs + 16*ib;
 #if defined(HAVE_VNNI256) || defined(HAVE_VNNIINT8)
-                    auto y128 = _mm_loadu_si128((const __m128i*)q8.y[iy][ibl].qs+ib);
-                    auto y = MM256_SET1_M128I(y128);
 #ifdef HAVE_VNNIINT8
-                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[0], _mm256_shuffle_epi32(y, 0x00));
-                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[1], _mm256_shuffle_epi32(y, 0x55));
-                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[2], _mm256_shuffle_epi32(y, 0xaa));
-                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[3], _mm256_shuffle_epi32(y, 0xff));
+                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[0], _mm256_set1_epi32(*((const int32_t *)(qy +  0))));
+                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[1], _mm256_set1_epi32(*((const int32_t *)(qy +  4))));
+                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[2], _mm256_set1_epi32(*((const int32_t *)(qy +  8))));
+                    isum[iy] = ggml_mm256_dpbssd_epi32(isum[iy], qx[3], _mm256_set1_epi32(*((const int32_t *)(qy + 12))));
 #else
-                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s0, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x00), qx[0]));
-                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s1, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0x55), qx[1]));
-                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s2, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xaa), qx[2]));
-                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s3, _mm256_sign_epi8(_mm256_shuffle_epi32(y, 0xff), qx[3]));
+                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s0, _mm256_sign_epi8(_mm256_set1_epi32(*((const int32_t *)(qy +  0))), qx[0]));
+                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s1, _mm256_sign_epi8(_mm256_set1_epi32(*((const int32_t *)(qy +  4))), qx[1]));
+                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s2, _mm256_sign_epi8(_mm256_set1_epi32(*((const int32_t *)(qy +  8))), qx[2]));
+                    isum[iy] = ggml_mm256_dpbusd_epi32(isum[iy], s3, _mm256_sign_epi8(_mm256_set1_epi32(*((const int32_t *)(qy + 12))), qx[3]));
 #endif
 #else
-                    auto qy = q8.y[iy][ibl].qs + 16*ib;
                     auto sumi1 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s0, _mm256_sign_epi8(load_y(qy +  0), qx[0])));
                     auto sumi2 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s1, _mm256_sign_epi8(load_y(qy +  4), qx[1])));
                     auto sumi3 = _mm256_madd_epi16(m1, _mm256_maddubs_epi16(s2, _mm256_sign_epi8(load_y(qy +  8), qx[2])));
