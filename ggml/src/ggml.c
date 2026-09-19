@@ -22619,7 +22619,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug,
                             nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) {
             ggml_numa_no_fallback(dst, "IQK rejected a fused up/gate kernel");
-            GGML_ABORT("fatal error");
+            GGML_ABORT("iqk_moe_fused_up_gate: unsupported type in chunked MoE path");
         }
 
         chunk_id_ug = atomic_fetch_add(counter, 1);
