@@ -5070,18 +5070,20 @@ struct DequantizerQ61 final : public BaseLegacyDequantizer<block_q6_1> {
         prepare1(i, bits.b);
     }
 
-    inline float16x4_t new_block(int i) {
-        ggml_half aux[4];
+    inline float16x8_t new_block(int i) {
+        uint32_t aux32[4];
+        const uint32_t * s32 = (const uint32_t *)&x[4*i].d;
         for (int k = 0; k < 4; ++k) {
-            aux[k] = x[4*i+k].d;
+            aux32[k] = *s32; s32 += sizeof(block_q6_1)/4;
             prepare1(4*i+k, bits.b + 2*k);
         }
-        return vld1_f16((const float16_t *)aux);
+        return vreinterpretq_f16_u8(vqtbl1q_u8(vld1q_u8((const uint8_t *)aux32), vreinterpretq_u8_u64(shuffle)));
     }
     inline float block_scale(int i) const { return GGML_FP16_TO_FP32(x[i].d); }
     inline float block_min(int i) const { return GGML_FP16_TO_FP32(x[i].m); }
 
     const uint8x16_t hmask = vdupq_n_u8(0x30);
+    const uint64x2_t shuffle = {0x0d0c090805040100, 0x0f0e0b0a07060302};
 };
 
 struct DequantizerIQ4NL final : public BaseLegacyDequantizer<block_iq4_nl> {

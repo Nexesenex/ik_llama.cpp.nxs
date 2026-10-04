@@ -344,18 +344,18 @@ static __device__ __forceinline__ T vec_dot_fattn_vec_KQ_q6_1(
         if (std::is_same<T, half>::value) {
             const half2  * Q_ds = (const half2  *) Q_ds_v;
 
-            const half2 d5d8_m5s8 = K_q6_1[ib].dm * Q_ds[k_KQ_0/WARP_SIZE];
-            const half2 sumid5d8_m5s8scaled = d5d8_m5s8 * make_half2(sumi, 1.0f/QI8_1);
-            sum += (T) (__low2half(sumid5d8_m5s8scaled) + __high2half(sumid5d8_m5s8scaled));
+            const half2 d6d8_m6s8 = K_q6_1[ib].dm * Q_ds[k_KQ_0/WARP_SIZE];
+            const half2 sumid6d8_m6s8scaled = d6d8_m6s8 * make_half2(sumi, 1.0f/QI8_1);
+            sum += (T) (__low2half(sumid6d8_m6s8scaled) + __high2half(sumid6d8_m6s8scaled));
         } else
 #endif // FP16_AVAILABLE
         {
             const float2 * Q_ds = (const float2 *) Q_ds_v;
 
-            const float sumid5d8   =  __low2float(K_q6_1[ib].dm)*Q_ds[k_KQ_0/WARP_SIZE].x * sumi;
-            const float m5s8scaled = __high2float(K_q6_1[ib].dm)*Q_ds[k_KQ_0/WARP_SIZE].y / QI8_1;
+            const float sumid6d8   =  __low2float(K_q6_1[ib].dm)*Q_ds[k_KQ_0/WARP_SIZE].x * sumi;
+            const float m6s8scaled = __high2float(K_q6_1[ib].dm)*Q_ds[k_KQ_0/WARP_SIZE].y / QI8_1;
 
-            sum += (T) (sumid5d8 + m5s8scaled);
+            sum += (T) (sumid6d8 + m6s8scaled);
         }
     }
 
