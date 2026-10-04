@@ -120,6 +120,7 @@ struct QTraitsInit {
         stub_traits[GGML_TYPE_Q5_0]          = { sizeof(block_q5_0),  QK5_0,    0, "q5_0" };
         stub_traits[GGML_TYPE_Q5_1]          = { sizeof(block_q5_1),  QK5_1,    0, "q5_1" };
         stub_traits[GGML_TYPE_Q6_0]          = { sizeof(block_q6_0),  QK6_0,    0, "q6_0" };
+        stub_traits[GGML_TYPE_Q6_1]          = { sizeof(block_q6_1),  QK6_1,    0, "q6_1" };
         stub_traits[GGML_TYPE_Q8_0]          = { sizeof(block_q8_0),  QK8_0,    0, "q8_0" };
         stub_traits[GGML_TYPE_Q8_1]          = { sizeof(block_q8_1),  QK8_1,    0, "q8_1" };
         stub_traits[GGML_TYPE_Q8_0_X4]       = { sizeof(block_q8_0),  QK8_0,    0, "q8_0_x4" };
@@ -303,6 +304,8 @@ struct FudgeTableInit {
         fudge_factors[GGML_TYPE_Q5_0]       = 1.0f;
         fudge_factors[GGML_TYPE_Q5_1]       = 1.0f;
         fudge_factors[GGML_TYPE_Q6_0]       = 1.0f;
+        fudge_factors[GGML_TYPE_Q6_1]       = 1.0f;
+        fudge_factors[GGML_TYPE_Q6_1_R4]    = 1.0f;
         fudge_factors[GGML_TYPE_Q8_0]       = 1.0f;
         fudge_factors[GGML_TYPE_Q8_1]       = 1.0f;
         fudge_factors[GGML_TYPE_Q8_0_X4]    = 1.0f;
