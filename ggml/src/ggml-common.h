@@ -272,6 +272,14 @@ typedef struct {
 } block_q6_1;
 static_assert(sizeof(block_q6_1) == 2*sizeof(ggml_half) + QK6_1/2 + QK6_1/4, "wrong q6_1 block size/padding");
 
+typedef struct {
+    ggml_half d[4];      // delta
+    ggml_half m[4];      // min
+    uint8_t qh[QK6_1];   // 5+6-th bit of quants
+    uint8_t qs[QK6_1*2]; // nibbles / quants
+} block_q6_1_r4;
+static_assert(sizeof(block_q6_1_r4) == 4*sizeof(ggml_half) + 4*sizeof(ggml_half) + QK6_1*2 + QK6_1, "wrong q6_1_r4 block size/padding");
+
 #define QK8_0 32
 typedef struct {
     ggml_half d;       // delta

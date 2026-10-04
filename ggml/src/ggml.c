@@ -995,6 +995,19 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .nrows                    = 1,
         .row_meta_size            = 0,
     },
+    [GGML_TYPE_Q6_1_R4] = {
+        .type_name                = "q6_1_r4",
+        .blck_size                = QK6_1,
+        .type_size                = sizeof(block_q6_1),
+        .is_quantized             = true,
+        .to_float                 = NULL, // TODO: repacked Q6_1 kernels
+        .from_float               = NULL,
+        .from_float_ref           = NULL,
+        .vec_dot                  = NULL,
+        .vec_dot_type             = GGML_TYPE_Q8_1,
+        .nrows                    = 1,
+        .row_meta_size            = 0,
+    },
     [GGML_TYPE_Q8_0] = {
         .type_name                = "q8_0",
         .blck_size                = QK8_0,
@@ -2505,6 +2518,7 @@ static float fudge_factors[GGML_TYPE_COUNT] = {
     [GGML_TYPE_Q5_1]       = 1.0f,
     [GGML_TYPE_Q6_0]       = 1.0f,
     [GGML_TYPE_Q6_1]       = 1.0f,
+    [GGML_TYPE_Q6_1_R4]    = 1.0f,
     [GGML_TYPE_Q8_0]       = 1.0f,
     [GGML_TYPE_Q8_1]       = 1.0f,
     [GGML_TYPE_Q8_0_X4]    = 1.0f,
@@ -6854,6 +6868,7 @@ enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype) {
         case GGML_FTYPE_MOSTLY_Q2_0_R8:       wtype = GGML_TYPE_Q2_0_R8;  break;
         case GGML_FTYPE_MOSTLY_Q5_0_R4:       wtype = GGML_TYPE_Q5_0_R4;  break;
         case GGML_FTYPE_MOSTLY_Q6_0_R4:       wtype = GGML_TYPE_Q6_0_R4;  break;
+        case GGML_FTYPE_MOSTLY_Q6_1_R4:       wtype = GGML_TYPE_Q6_1_R4;  break;
         case GGML_FTYPE_MOSTLY_Q8_0_R8:       wtype = GGML_TYPE_Q8_0_R8;  break;
         case GGML_FTYPE_MOSTLY_IQ4_XS:        wtype = GGML_TYPE_IQ4_XS;   break;
         case GGML_FTYPE_MOSTLY_MXFP4:         wtype = GGML_TYPE_MXFP4;    break;
@@ -16213,6 +16228,7 @@ static void ggml_compute_forward_add_q_f32(
         case GGML_TYPE_Q4_0_R8: \
         case GGML_TYPE_Q5_0_R4: \
         case GGML_TYPE_Q6_0_R4: \
+        case GGML_TYPE_Q6_1_R4: \
         case GGML_TYPE_I2_S: \
         case GGML_TYPE_Q8_0_R8: \
         case GGML_TYPE_MXFP4: \
