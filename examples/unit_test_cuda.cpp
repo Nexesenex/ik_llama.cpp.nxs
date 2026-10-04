@@ -540,7 +540,7 @@ static void ref_quantize_q6_1(void * dst, const float * src, int64_t nrows, int6
         const float d  = (mx - mn)/63.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        float sumqx = 0.0f, sumq2 = 0.0f;
+        double sumw = 0.0, sumwq = 0.0, sumwq2 = 0.0, sumwx = 0.0, sumwxq = 0.0;
         uint8_t L[QK6_1];
         for (int j = 0; j < QK6_1/2; ++j) {
             const float v0 = xb[j];
@@ -553,16 +553,29 @@ static void ref_quantize_q6_1(void * dst, const float * src, int64_t nrows, int6
             c1 = c1 > 63 ? 63 : c1;
             L[j] = (uint8_t)c0;
             L[j + QK6_1/2] = (uint8_t)c1;
-            const float w0 = v0*v0;
-            const float w1 = v1*v1;
-            sumqx += w0*c0*(v0 - mn) + w1*c1*(v1 - mn);
-            sumq2 += w0*c0*c0 + w1*c1*c1;
+            const double w0 = (double)v0*(double)v0;
+            const double w1 = (double)v1*(double)v1;
+            const double q0 = (uint8_t)c0;
+            const double q1 = (uint8_t)c1;
+            sumw   += w0 + w1;
+            sumwq  += w0*q0 + w1*q1;
+            sumwq2 += w0*q0*q0 + w1*q1*q1;
+            sumwx  += w0*(double)v0 + w1*(double)v1;
+            sumwxq += w0*q0*(double)v0 + w1*q1*(double)v1;
         }
 
-        const float df = sumq2 > 0.0f ? sumqx/sumq2 : fudge*d;
+        const double D = sumw*sumwq2 - sumwq*sumwq;
+        double dfinal, mfinal;
+        if (D > 0.0) {
+            dfinal = (sumw*sumwxq - sumwq*sumwx)/D;
+            mfinal = (sumwq2*sumwx - sumwq*sumwxq)/D;
+        } else {
+            dfinal = (double)(fudge*d);
+            mfinal = (double)mn;
+        }
         // Bit-twiddle FP16 so NaN payload matches ggml_compute_fp32_to_fp16.
-        yb->d = (ggml_half)fp32_to_fp16_ggml_host(df);
-        yb->m = (ggml_half)fp32_to_fp16_ggml_host(mn);
+        yb->d = (ggml_half)fp32_to_fp16_ggml_host((float)dfinal);
+        yb->m = (ggml_half)fp32_to_fp16_ggml_host((float)mfinal);
 
         ref_pack_q6_0(L, yb->qs, yb->qh);
     }

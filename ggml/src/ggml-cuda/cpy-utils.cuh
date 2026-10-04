@@ -309,36 +309,60 @@ static __device__ void quantize_f32_q6_1_block(const float * __restrict__ xi, bl
         if (v > vmax) vmax = v;
     }
 
-    const float d  = (vmax - vmin) / ((1 << 6) - 1);
-    const float id = d ? 1.0f/d : 0.0f;
-
-    y->dm.x = d;
-    y->dm.y = vmin;
+    const float d  = __fdiv_rn(__fsub_rn(vmax, vmin), (float)((1 << 6) - 1));
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
 
     memset(y->qh, 0, QK6_1/4);
 
-    float sumqx = 0, sumq2 = 0;
+    // Joint (d, m) least-squares refit, same double order as
+    // quantize_row_q6_1_ref (RN intrinsics: this file builds under
+    // -use_fast_math, plain operators could fuse).
+    uint8_t L[QK6_1];
+    double sumw = 0.0, sumwq = 0.0, sumwq2 = 0.0, sumwx = 0.0, sumwxq = 0.0;
     for (int j = 0; j < QK6_1/2; ++j) {
         const float v0 = xi[0       + j];
         const float v1 = xi[QK6_1/2 + j];
-        const float x0 = (v0 - vmin)*id;
-        const float x1 = (v1 - vmin)*id;
+        const float x0 = __fmul_rn(__fsub_rn(v0, vmin), id);
+        const float x1 = __fmul_rn(__fsub_rn(v1, vmin), id);
 
-        const uint8_t xi0 = min(63, (int8_t)(x0 + 0.5f));
-        const uint8_t xi1 = min(63, (int8_t)(x1 + 0.5f));
-        float q0 = xi0;
-        float q1 = xi1;
-        float w0 = v0*v0;
-        float w1 = v1*v1;
-        sumqx += w0*q0*(v0 - vmin) + w1*q1*(v1 - vmin);
-        sumq2 += w0*q0*q0 + w1*q1*q1;
+        int c0 = (int)(__fadd_rn(x0, 0.5f));
+        int c1 = (int)(__fadd_rn(x1, 0.5f));
+        c0 = c0 > 63 ? 63 : c0;
+        c1 = c1 > 63 ? 63 : c1;
+        L[j] = (uint8_t)c0;
+        L[j + QK6_1/2] = (uint8_t)c1;
 
-        y->qs[j]  = (xi0 & 0xf) | ((xi1 & 0xf) << 4);
-        const uint8_t h = (xi0 >> 4) | ((xi1 >> 4) << 2);
-        y->qh[j%(QK6_1/4)] |= (h << 4*(j/(QK6_1/4)));
+        const double w0 = __dmul_rn((double)v0, (double)v0);
+        const double w1 = __dmul_rn((double)v1, (double)v1);
+        const double q0 = (double)(uint8_t)c0;
+        const double q1 = (double)(uint8_t)c1;
+        sumw   = __dadd_rn(sumw,   __dadd_rn(w0, w1));
+        sumwq  = __dadd_rn(sumwq,  __dadd_rn(__dmul_rn(w0, q0), __dmul_rn(w1, q1)));
+        sumwq2 = __dadd_rn(sumwq2, __dadd_rn(__dmul_rn(__dmul_rn(w0, q0), q0),
+                                             __dmul_rn(__dmul_rn(w1, q1), q1)));
+        sumwx  = __dadd_rn(sumwx,  __dadd_rn(__dmul_rn(w0, (double)v0), __dmul_rn(w1, (double)v1)));
+        sumwxq = __dadd_rn(sumwxq, __dadd_rn(__dmul_rn(__dmul_rn(w0, q0), (double)v0),
+                                             __dmul_rn(__dmul_rn(w1, q1), (double)v1)));
     }
-    if (sumq2 > 0) {
-        y->dm.x = sumqx/sumq2;
+
+    const double D = __dsub_rn(__dmul_rn(sumw, sumwq2), __dmul_rn(sumwq, sumwq));
+    double dfinal, mfinal;
+    if (D > 0.0) {
+        dfinal = __ddiv_rn(__dsub_rn(__dmul_rn(sumw, sumwxq), __dmul_rn(sumwq, sumwx)), D);
+        mfinal = __ddiv_rn(__dsub_rn(__dmul_rn(sumwq2, sumwx), __dmul_rn(sumwq, sumwxq)), D);
+    } else {
+        // Degenerate (constant) block: naive scale, data min (exact); no
+        // fudge on this runtime path, matching the previous behavior.
+        dfinal = (double)d;
+        mfinal = (double)vmin;
+    }
+    y->dm.x = __float2half_rn((float)dfinal);
+    y->dm.y = __float2half_rn((float)mfinal);
+
+    for (int j = 0; j < QK6_1/2; ++j) {
+        y->qs[j]  = (L[j] & 0xf) | ((L[j + QK6_1/2] & 0xf) << 4);
+        const uint8_t h = (L[j] >> 4) | ((L[j + QK6_1/2] >> 4) << 2);
+        y->qh[j%(QK6_1/4)] |= (h << 4*(j/(QK6_1/4)));
     }
 }
 

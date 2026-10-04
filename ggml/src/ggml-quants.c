@@ -1029,11 +1029,14 @@ void quantize_row_q6_1_ref(const float * restrict x, block_q6_1 * restrict y, in
         const float d  = (max - min) / ((1 << 6) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].m = GGML_FP32_TO_FP16(min);
-
         memset(y[i].qh, 0, qk/4);
 
-        float sumqx = 0, sumq2 = 0;
+        // Joint (d, m) least-squares refit with fixed codes: minimizes
+        // sum w*(v - (d*q + m))^2, same optimum class as make_qkx3_quants
+        // but closed-form. Double sums like make_qkx3_quants (products of
+        // w up to ~1e12 need the headroom); the CPU/CUDA/test replays use
+        // the same double order so they stay bit-exact.
+        double sumw = 0.0, sumwq = 0.0, sumwq2 = 0.0, sumwx = 0.0, sumwxq = 0.0;
         for (int j = 0; j < qk/2; ++j) {
             const float v0 = x[i*qk + 0    + j];
             const float v1 = x[i*qk + qk/2 + j];
@@ -1048,13 +1051,28 @@ void quantize_row_q6_1_ref(const float * restrict x, block_q6_1 * restrict y, in
             const uint8_t h = (xi0 >> 4) | ((xi1 >> 4) << 2);
             y[i].qh[j%(qk/4)] |= (h << 4*(j/(qk/4)));
 
-            const float w0 = v0*v0;
-            const float w1 = v1*v1;
-            sumqx += w0*xi0*(v0 - min) + w1*xi1*(v1 - min);
-            sumq2 += w0*xi0*xi0 + w1*xi1*xi1;
+            const double w0 = (double)v0*(double)v0;
+            const double w1 = (double)v1*(double)v1;
+            const double q0 = xi0;
+            const double q1 = xi1;
+            sumw   += w0 + w1;
+            sumwq  += w0*q0 + w1*q1;
+            sumwq2 += w0*q0*q0 + w1*q1*q1;
+            sumwx  += w0*(double)v0 + w1*(double)v1;
+            sumwxq += w0*q0*(double)v0 + w1*q1*(double)v1;
         }
 
-        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(sumqx/sumq2) : GGML_FP32_TO_FP16(fudge*d);
+        // Normal equations: D >= 0 by Cauchy-Schwarz; D == 0 iff codes are
+        // (w-weighted) constant, in which case any (d, m) on the line fits
+        // and we keep the naive scale with the data min (exact for flat).
+        const double D = sumw*sumwq2 - sumwq*sumwq;
+        if (D > 0.0) {
+            y[i].d = GGML_FP32_TO_FP16((float)((sumw*sumwxq - sumwq*sumwx)/D));
+            y[i].m = GGML_FP32_TO_FP16((float)((sumwq2*sumwx - sumwq*sumwxq)/D));
+        } else {
+            y[i].d = GGML_FP32_TO_FP16(fudge*d);
+            y[i].m = GGML_FP32_TO_FP16(min);
+        }
     }
 }
 

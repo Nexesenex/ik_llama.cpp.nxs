@@ -581,7 +581,8 @@ static __global__ void quantize_q6_1_kernel(
     const float id = d0 ? __fdiv_rn(1.0f, d0) : 0.0f;
 
     uint8_t L[QK6_1];
-    float sumqx = 0.0f, sumq2 = 0.0f;
+    // Joint (d, m) least-squares refit, same double order as quantize_row_q6_1_ref.
+    double sumw = 0.0, sumwq = 0.0, sumwq2 = 0.0, sumwx = 0.0, sumwxq = 0.0;
     for (int j = 0; j < QK6_1/2; ++j) {
         const float v0 = xb[j];
         const float v1 = xb[j + QK6_1/2];
@@ -596,22 +597,33 @@ static __global__ void quantize_q6_1_kernel(
         L[j] = (uint8_t)c0;
         L[j + QK6_1/2] = (uint8_t)c1;
 
-        const float w0 = __fmul_rn(v0, v0);
-        const float w1 = __fmul_rn(v1, v1);
-        const float q0 = (float)c0;
-        const float q1 = (float)c1;
-        sumqx = __fadd_rn(sumqx, __fadd_rn(__fmul_rn(__fmul_rn(w0, q0), __fsub_rn(v0, bmin)),
-                                           __fmul_rn(__fmul_rn(w1, q1), __fsub_rn(v1, bmin))));
-        sumq2 = __fadd_rn(sumq2, __fadd_rn(__fmul_rn(__fmul_rn(w0, q0), q0),
-                                           __fmul_rn(__fmul_rn(w1, q1), q1)));
+        const double w0 = __dmul_rn((double)v0, (double)v0);
+        const double w1 = __dmul_rn((double)v1, (double)v1);
+        const double q0 = (double)(uint8_t)c0;
+        const double q1 = (double)(uint8_t)c1;
+        sumw   = __dadd_rn(sumw,   __dadd_rn(w0, w1));
+        sumwq  = __dadd_rn(sumwq,  __dadd_rn(__dmul_rn(w0, q0), __dmul_rn(w1, q1)));
+        sumwq2 = __dadd_rn(sumwq2, __dadd_rn(__dmul_rn(__dmul_rn(w0, q0), q0),
+                                             __dmul_rn(__dmul_rn(w1, q1), q1)));
+        sumwx  = __dadd_rn(sumwx,  __dadd_rn(__dmul_rn(w0, (double)v0), __dmul_rn(w1, (double)v1)));
+        sumwxq = __dadd_rn(sumwxq, __dadd_rn(__dmul_rn(__dmul_rn(w0, q0), (double)v0),
+                                             __dmul_rn(__dmul_rn(w1, q1), (double)v1)));
     }
 
-    const float d_final = sumq2 > 0.0f ? __fdiv_rn(sumqx, sumq2) : __fmul_rn(fudge, d0);
+    double dfinal, mfinal;
+    const double D = __dsub_rn(__dmul_rn(sumw, sumwq2), __dmul_rn(sumwq, sumwq));
+    if (D > 0.0) {
+        dfinal = __ddiv_rn(__dsub_rn(__dmul_rn(sumw, sumwxq), __dmul_rn(sumwq, sumwx)), D);
+        mfinal = __ddiv_rn(__dsub_rn(__dmul_rn(sumwq2, sumwx), __dmul_rn(sumwq, sumwxq)), D);
+    } else {
+        dfinal = (double)__fmul_rn(fudge, d0);
+        mfinal = (double)bmin;
+    }
 
     block_q6_1 * y = (block_q6_1 *)vy;
     // bit-twiddle FP16 (see Q5_1 imatrix kernel): NaN-scale payload must match.
-    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(d_final)),
-                              __ushort_as_half(fp32_to_fp16_ggml(bmin)));
+    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(__double2float_rn(dfinal))),
+                              __ushort_as_half(fp32_to_fp16_ggml(__double2float_rn(mfinal))));
 
     pack_q6_1_device(L, y, ib);
 }
