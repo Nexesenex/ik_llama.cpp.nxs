@@ -462,16 +462,13 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
     }
 
     float amax = fabsf(vals[0]);
-    float sum  = vals[0];
 #pragma unroll
     for (int l = 1; l < sizeof(int); ++l) {
         amax = fmaxf(amax, fabsf(vals[l]));
-        sum += vals[l];
     }
 #pragma unroll
     for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, mask, 32));
-        sum +=             __shfl_xor_sync(0xFFFFFFFF, sum,  mask, 32);
     }
 
     const float d = amax / 127;
@@ -485,14 +482,22 @@ static __device__ __forceinline__ void quantize_q8_1_to_shared(
         }
     }
 
+    // s = d*sum(q): exact integer reduction of the stored codes, like CPU/IQK.
+    int qsum = (int)q8[0] + (int)q8[1] + (int)q8[2] + (int)q8[3];
+#pragma unroll
+    for (int mask = QI8_1/2; mask > 0; mask >>= 1) {
+        qsum += __shfl_xor_sync(0xFFFFFFFF, qsum, mask, 32);
+    }
+
     if (ni == WARP_SIZE || threadIdx.x < ni) {
         yq32[threadIdx.x] = q32;
     }
     if (threadIdx.x % QI8_1 == 0 && (ni == WARP_SIZE || threadIdx.x < ni)) {
+        const float ss = d * (float)qsum;
         if (std::is_same<Tds, half2>::value) {
-            ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, sum);
+            ((half2  *) yds)[threadIdx.x/QI8_1] =  make_half2(d, ss);
         } else {
-            ((float2 *) yds)[threadIdx.x/QI8_1] = make_float2(d, sum);
+            ((float2 *) yds)[threadIdx.x/QI8_1] = make_float2(d, ss);
         }
     }
 }
