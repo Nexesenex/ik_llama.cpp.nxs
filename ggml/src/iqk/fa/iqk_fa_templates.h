@@ -994,6 +994,144 @@ struct HelperQ61 final : public BaseHelper {
 #endif
 };
 
+// Expand 16 Q5 high bits (one half-block) to 16 bytes with the bit at 0x10.
+// hmask5 byte k holds 1<<(k%8); cmpeq keeps 0xFF where the bit is set.
+#ifndef __aarch64__
+static inline __m128i q5_qh_expand_128(uint16_t half, const __m128i & hmask5) {
+    // Replicate each qh byte across 8 bytes so byte k holds bit k of half;
+    // hmask5 byte k holds 1<<(k%8) and cmpeq keeps 0xFF where the bit is set.
+    const uint64_t rep = 0x0101010101010101ULL;
+    auto vv = _mm_set_epi64x((half >> 8)*rep, (half & 0xff)*rep);
+    auto t = _mm_cmpeq_epi8(_mm_and_si128(vv, hmask5), hmask5);
+    return _mm_and_si128(t, _mm_set1_epi8(0x10));
+}
+#endif
+
+struct HelperQ50 final : public BaseHelper {
+    constexpr static ggml_type type = GGML_TYPE_Q5_0;
+#ifdef __aarch64__
+    using block_q8 = block_q8_0;
+    constexpr static int block_size_q = QK8_0;
+#else
+    using block_q8 = block_q8_2;
+    constexpr static int block_size_q = QK8_2;
+#endif
+    using Base = BaseHelper;
+    HelperQ50(const char * data, int stride) : Base(data, stride) {}
+
+    // Needed for v * softmax(k * q)
+    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+        int j = F16::block_size*i;
+        auto dl = (const block_q5_0 *)Base::lblock(l1) + j/QK5_0;
+        uint32_t qh32; std::memcpy(&qh32, dl->qh, 4);
+#ifdef __aarch64__
+        uint16_t half = (j%QK5_0) ? (uint16_t)(qh32 >> 16) : (uint16_t)qh32;
+        auto qs = vld1q_u8(dl->qs);
+        qs = j%QK5_0 ? vshrq_n_u8(qs, 4) : vandq_u8(qs, mask_l);
+        auto v = vcombine_u8(vdup_n_u8((uint8_t)(half & 0xff)), vdup_n_u8((uint8_t)(half >> 8)));
+        auto bh = vandq_u8(vshlq_u8(v, hshift), vdupq_n_u8(1));
+        bh = vshlq_n_u8(bh, 4);
+        auto qss = vaddq_s8(vreinterpretq_s8_u8(vorrq_u8(qs, bh)), m16);
+        auto vd = F16::set1(*(const float16_t *)&dl->d);
+        v1 = vmulq_f16(vd, vcvtq_f16_s16(vmovl_s8(vget_low_s8(qss))));
+        v2 = vmulq_f16(vd, vcvtq_f16_s16(vmovl_s8(vget_high_s8(qss))));
+#else
+        auto vd = F16::set1(GGML_FP16_TO_FP32(dl->d));
+        auto bl = _mm_loadu_si128((const __m128i *)dl->qs);
+#ifdef __AVX512F__
+        auto bh_lo = q5_qh_expand_128((uint16_t)qh32, hmask5);
+        auto bh_hi = q5_qh_expand_128((uint16_t)(qh32 >> 16), hmask5);
+        auto ql = _mm_add_epi8(_mm_or_si128(_mm_and_si128(bl, mask_l), bh_lo), m16);
+        auto qh = _mm_add_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(bl, 4), mask_l), bh_hi), m16);
+        v1 = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(ql)));
+        v2 = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(qh)));
+#else
+        auto bh = q5_qh_expand_128((j%QK5_0) ? (uint16_t)(qh32 >> 16) : (uint16_t)qh32, hmask5);
+        if (j%QK5_0) {
+            bl = _mm_srli_epi16(bl, 4);
+        }
+        auto q16 = _mm256_cvtepi8_epi16(_mm_add_epi8(_mm_or_si128(_mm_and_si128(bl, mask_l), bh), m16));
+        v1 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(q16))));
+        v2 = _mm256_mul_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(q16, 1))));
+#endif
+#endif
+    }
+
+#ifdef __AVX2__
+    const __m128i mask_l = _mm_set1_epi8(0x0f);
+    const __m128i m16    = _mm_set1_epi8(-16);
+    const __m128i hmask5 = _mm_set_epi8((char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
+                                        (char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01);
+#else
+    const uint8x16_t mask_l = vdupq_n_u8(0x0f);
+    const  int8x16_t m16    = vdupq_n_s8(-16);
+    const   int8x16_t hshift = {-0,-1,-2,-3,-4,-5,-6,-7,-0,-1,-2,-3,-4,-5,-6,-7};
+#endif
+};
+
+struct HelperQ51 final : public BaseHelper {
+    constexpr static ggml_type type = GGML_TYPE_Q5_1;
+#ifdef __aarch64__
+    using block_q8 = block_q8_0;
+    constexpr static int block_size_q = QK8_0;
+#else
+    using block_q8 = block_q8_2;
+    constexpr static int block_size_q = QK8_2;
+#endif
+    using Base = BaseHelper;
+    HelperQ51(const char * data, int stride) : Base(data, stride) {}
+
+    // Needed for v * softmax(k * q)
+    inline void load(int l1, int i, F16::Data& v1, F16::Data& v2) const {
+        int j = F16::block_size*i;
+        auto dl = (const block_q5_1 *)Base::lblock(l1) + j/QK5_1;
+        uint32_t qh32; std::memcpy(&qh32, dl->qh, 4);
+#ifdef __aarch64__
+        uint16_t half = (j%QK5_1) ? (uint16_t)(qh32 >> 16) : (uint16_t)qh32;
+        auto qs = vld1q_u8(dl->qs);
+        qs = j%QK5_1 ? vshrq_n_u8(qs, 4) : vandq_u8(qs, mask_l);
+        auto v = vcombine_u8(vdup_n_u8((uint8_t)(half & 0xff)), vdup_n_u8((uint8_t)(half >> 8)));
+        auto bh = vandq_u8(vshlq_u8(v, hshift), vdupq_n_u8(1));
+        bh = vshlq_n_u8(bh, 4);
+        qs = vorrq_u8(qs, bh);
+        auto vd = F16::set1(*(const float16_t *)&dl->d);
+        auto vm = F16::set1(*(const float16_t *)&dl->m);
+        auto qss = vreinterpretq_s8_u8(qs);
+        v1 = vfmaq_f16(vm, vd, vcvtq_f16_s16(vmovl_s8(vget_low_s8(qss))));
+        v2 = vfmaq_f16(vm, vd, vcvtq_f16_s16(vmovl_s8(vget_high_s8(qss))));
+#else
+        auto vd = F16::set1(GGML_FP16_TO_FP32(dl->d));
+        auto vm = F16::set1(GGML_FP16_TO_FP32(dl->m));
+        auto bl = _mm_loadu_si128((const __m128i *)dl->qs);
+#ifdef __AVX512F__
+        auto bh_lo = q5_qh_expand_128((uint16_t)qh32, hmask5);
+        auto bh_hi = q5_qh_expand_128((uint16_t)(qh32 >> 16), hmask5);
+        auto ql = _mm_or_si128(_mm_and_si128(bl, mask_l), bh_lo);
+        auto qh = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(bl, 4), mask_l), bh_hi);
+        v1 = _mm512_fmadd_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(ql)), vm);
+        v2 = _mm512_fmadd_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(qh)), vm);
+#else
+        auto bh = q5_qh_expand_128((j%QK5_1) ? (uint16_t)(qh32 >> 16) : (uint16_t)qh32, hmask5);
+        if (j%QK5_1) {
+            bl = _mm_srli_epi16(bl, 4);
+        }
+        auto q16 = _mm256_cvtepi8_epi16(_mm_or_si128(_mm_and_si128(bl, mask_l), bh));
+        v1 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(q16))), vm);
+        v2 = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm256_extracti128_si256(q16, 1))), vm);
+#endif
+#endif
+    }
+
+#ifdef __AVX2__
+    const __m128i mask_l = _mm_set1_epi8(0x0f);
+    const __m128i hmask5 = _mm_set_epi8((char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
+                                        (char)0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01);
+#else
+    const uint8x16_t mask_l = vdupq_n_u8(0x0f);
+    const   int8x16_t hshift = {-0,-1,-2,-3,-4,-5,-6,-7,-0,-1,-2,-3,-4,-5,-6,-7};
+#endif
+};
+
 template <int q_step_in, int k_step_in>
 struct FlashMS {
     constexpr static int q_step = q_step_in;
@@ -1985,6 +2123,8 @@ struct FlashAttn {
                       std::is_same_v<KHelper, HelperIQ4nl> ||
                       std::is_same_v<KHelper, HelperQ60> ||
                       std::is_same_v<KHelper, HelperQ61> ||
+                      std::is_same_v<KHelper, HelperQ50> ||
+                      std::is_same_v<KHelper, HelperQ51> ||
                       std::is_same_v<KHelper, HelperQ80R8<Dk>> ||
                       std::is_same_v<KHelper, HelperQ80> ||
                       std::is_same_v<KHelper, HelperQ8KV<Dk>> ||
@@ -2657,6 +2797,14 @@ inline bool iqk_flash_helper_T(KHelper& kh, ggml_type type_v,
             HelperIQ4nl vh(v, stride_v);
             iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
+        case GGML_TYPE_Q5_0: {
+            HelperQ50 vh(v, stride_v);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
+        } break;
+        case GGML_TYPE_Q5_1: {
+            HelperQ51 vh(v, stride_v);
+            iqk_flash_helper<Dk, Dv, k_step>(kh, vh, nq1, nk1, stride_q, stride_m, stride_qkv, q, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
+        } break;
 #endif
         default: return false;
     }
@@ -2706,6 +2854,14 @@ inline bool iqk_flash_helper_T(ggml_type type_k, ggml_type type_v,
         } break;
         case GGML_TYPE_IQ4_NL: {
             HelperIQ4nl kh(k, stride_k);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
+        } break;
+        case GGML_TYPE_Q5_0: {
+            HelperQ50 kh(k, stride_k);
+            result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
+        } break;
+        case GGML_TYPE_Q5_1: {
+            HelperQ51 kh(k, stride_k);
             result = iqk_flash_helper_T<Dk, Dv, k_step>(kh, type_v, nq1, nk1, stride_q, stride_v, stride_m, stride_qkv, q, v, mask, scale, softcap, qkv, sinkf, sink_stride, M, S, bias);
         } break;
 #endif

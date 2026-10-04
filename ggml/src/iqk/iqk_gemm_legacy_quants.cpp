@@ -6732,6 +6732,23 @@ inline std::pair<mul_mat_t, int> mul_mat_kernel(int int_typeA, int nq) {
 #endif
 #endif
     }
+    else if (typeA == GGML_TYPE_Q5_0) {
+#ifdef __aarch64__
+        MAKE_FUNCS(mul_mat_qX_0_q8_0<DequantizerQ50, nq);
+#else
+        if (nq == 1) return std::make_pair(mul_mat_qX_0_q8_2_Tx<Q5_0_1_Unpacker, 1, k_step>, 1);
+        if (nq == 2) return std::make_pair(mul_mat_qX_0_q8_2_Tx<Q5_0_1_Unpacker, 2, k_step>, 2);
+        if (nq == 4) return std::make_pair(mul_mat_qX_0_q8_2_Tx<Q5_0_1_Unpacker, 4, k_step>, 4);
+        MAKE_FUNCS(mul_mat_qX_1_q8_2_T<Q5_0_1_Unpacker, nq);
+#endif
+    }
+    else if (typeA == GGML_TYPE_Q5_1) {
+#ifdef __aarch64__
+        MAKE_FUNCS(mul_mat_qX_1_q8_1<DequantizerQ51, nq);
+#else
+        MAKE_FUNCS(mul_mat_qX_1_q8_2_T<Q5_1_Unpacker, nq);
+#endif
+    }
 #endif
     else {
         GGML_ASSERT(false);
