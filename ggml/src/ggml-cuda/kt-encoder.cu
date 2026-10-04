@@ -771,7 +771,7 @@ GGML_CALL bool ggml_cuda_quantize_supported(enum ggml_type type) {
     // Mirrors the ggml_cuda_quantize dispatcher below; extend alongside it.
     const bool ks = type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ5_KS || type == GGML_TYPE_IQ4_KS_R4 ||
         type == GGML_TYPE_IQ4_KS_R16 || type == GGML_TYPE_IQ5_KS_R4;
-    const bool qleg = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q5_0 ||
+    const bool qleg = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q6_1 || type == GGML_TYPE_Q5_0 ||
         type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_1;
     const bool qk = type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K ||
         type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q2_K;
@@ -787,7 +787,7 @@ GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float
     const bool ks = type == GGML_TYPE_IQ3_KS || type == GGML_TYPE_IQ4_KS || type == GGML_TYPE_IQ5_KS || type == GGML_TYPE_IQ4_KS_R4 ||
         type == GGML_TYPE_IQ4_KS_R16 || type == GGML_TYPE_IQ5_KS_R4;
     const bool is_nt = type == GGML_TYPE_IQ4_NT || type == GGML_TYPE_IQ3_NT;
-    const bool qleg = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q5_0 ||
+    const bool qleg = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q6_1 || type == GGML_TYPE_Q5_0 ||
         type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_1;
     const bool qk = type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K ||
         type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q2_K;

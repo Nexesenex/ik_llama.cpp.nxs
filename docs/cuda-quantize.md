@@ -1,10 +1,10 @@
 # CUDA Bit-Exact Quantization for GGUF
 
 Follow-up to PR 2572 (Joel's IQ4_KT/IQ3_KT encoder). Adds bit-exact CUDA
-encoders for 12 GGUF block quants, merged into Joel's single entry
+encoders for 13 GGUF block quants, merged into Joel's single entry
 `ggml_cuda_quantize(device, type, ..., nslice, imatrix)` in
 `ggml/src/ggml-cuda/kt-encoder.cu`, which stays the lead plumbing.
-Order after KT: Q8_0, Q6_0, Q5_0, Q4_0, Q5_1, Q4_1, IQ4_NL, IQ4_XS.
+Order after KT: Q8_0, Q6_0, Q6_1, Q5_0, Q4_0, Q5_1, Q4_1, IQ4_NL, IQ4_XS.
 Q5_0/Q4_0 sections are bannered for one-shot removal.
 
 ## 1. Bit-exactness model
@@ -25,6 +25,7 @@ single-threaded in exact CPU order with RN intrinsics (float and double).
 |------|--------------------|--------------|-------|
 | Q8_0 | max/\|x\|, `d=amax/127`, `roundf(x*id)` | weighted LS over the plain codes, `d=sumqx/sumq2`, `w=qw*sqrt(sigma2+x*x)` | yes (`GGML_TYPE_Q8_0`) |
 | Q6_0 | OLS `make_qx` (w=x*x) — no plain path on CPU | OLS `make_qx` (w=qw*sqrt) | yes |
+| Q6_1 | min/max + OLS (w=v*v), `MIN(63,…)` clamp, fudge fallback | `make_qkx3` (nmax=63, doubles) | yes |
 | Q5_0 | argmax signed-max, `d=max/-16`, `MIN(31,(int8_t)(x*id+16.5))`, qh bitmap | OLS `make_qx` (nmax=16) | yes |
 | Q4_0 | argmax signed-max, `d=max/-8`, `MIN(15,(int8_t)(x*id+8.5))` | OLS `make_qx` (nmax=8) | yes |
 | Q5_1 | min/max, `d=(max-min)/31`, `(uint8_t)((x-min)*id+0.5)` no clamp, qh bitmap | `make_qkx3` (nmax=31, doubles) | no |
@@ -40,9 +41,10 @@ tensors never hit this (proven by e2e SHAs).
 
 ## 3. Kernel design (`ggml/src/ggml-cuda/qleg-encoder.cu`, `qk-encoder.cu`, `iq-encoder.cu`)
 
-- Plain legacy encoders (Q8_0/Q4_0/Q5_0/Q5_1/Q4_1) replay the CPU refs in
-  one thread per block; the other families keep their own tiling (KT uses
-  warp-per-32-block with shuffle reductions).
+- Plain legacy encoders (Q8_0/Q6_1/Q4_0/Q5_0/Q5_1/Q4_1) replay the CPU
+  refs in one thread per block (Q6_1 replays the min/max + OLS ref); the
+  other families keep their own tiling (KT uses warp-per-32-block with
+  shuffle reductions).
 - OLS/imatrix/codebook: one thread per block (superblock for XS), shared
   helpers (`iq4nl_opt_block_device`, pack helpers, warp argmax/minmax/nibble
   helpers); `make_qkx3` replay uses double RN intrinsics.
@@ -77,6 +79,6 @@ imatrix helps up to -0.6 on Q4_1).
 
 ## 6. Follow-ups
 
-- Q6_1: CPU-only (no CUDA kernel).
+- K-quants, IQ1/IQ2: CPU-only (scan-order-dependent searches).
 - Host-level read/write pipelining in llama-quantize untouched (shared code).
 - Q4_0/Q5_0 (and Q5_1/Q4_1) removable via bannered sections if requested.

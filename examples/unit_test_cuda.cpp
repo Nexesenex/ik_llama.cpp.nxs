@@ -67,7 +67,7 @@ struct quant_spec {
     bool         nan_block_equal; // skip the whole block when both d are non-finite
 };
 
-// Joel single-entry wrappers (nslice=1); order Q8_0,Q6_0,Q5_0,Q4_0,Q5_1,Q4_1,IQ4_NL,IQ4_XS,IQ3_S,IQ3_XXS,IQ2_S,IQ2_XS,IQ2_XXS,IQ1_M,IQ1_S,Q6_K,Q5_K,Q4_K,Q3_K,Q2_K,IQ4_KT,IQ3_KT.
+// Joel single-entry wrappers (nslice=1); order Q8_0,Q6_0,Q6_1,Q5_0,Q4_0,Q5_1,Q4_1,IQ4_NL,IQ4_XS,IQ3_S,IQ3_XXS,IQ2_S,IQ2_XS,IQ2_XXS,IQ1_M,IQ1_S,Q6_K,Q5_K,Q4_K,Q3_K,Q2_K,IQ4_KT,IQ3_KT.
 template<ggml_type T>
 static size_t cuda_plain(const float * s, void * d, int64_t r, int64_t n) {
     return ggml_cuda_quantize(g_cuda_device, T, s, d, r, n, 1, nullptr);
@@ -519,6 +519,52 @@ static void ref_quantize_q6_0(void * dst, const float * src, int64_t nrows, int6
 
             ref_pack_q6_0((const uint8_t *)L, y[ib].qs, y[ib].qh);
         }
+    }
+}
+
+// Local copy of quantize_row_q6_1_ref (ggml-quants.c): min/max, OLS w=v*v, fudge fallback.
+static void ref_quantize_q6_1(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_1);
+    const int64_t nb = (nrows*n_per_row)/QK6_1;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = src + ib*QK6_1;
+        block_q6_1 *  yb = (block_q6_1 *)dst + ib;
+
+        float mn = FLT_MAX;
+        float mx = -FLT_MAX;
+        for (int j = 0; j < QK6_1; ++j) {
+            if (xb[j] < mn) mn = xb[j];
+            if (xb[j] > mx) mx = xb[j];
+        }
+
+        const float d  = (mx - mn)/63.0f;
+        const float id = d ? 1.0f/d : 0.0f;
+
+        float sumqx = 0.0f, sumq2 = 0.0f;
+        uint8_t L[QK6_1];
+        for (int j = 0; j < QK6_1/2; ++j) {
+            const float v0 = xb[j];
+            const float v1 = xb[j + QK6_1/2];
+            const float x0 = (v0 - mn)*id;
+            const float x1 = (v1 - mn)*id;
+            int c0 = (int)(x0 + 0.5f);
+            int c1 = (int)(x1 + 0.5f);
+            c0 = c0 > 63 ? 63 : c0;
+            c1 = c1 > 63 ? 63 : c1;
+            L[j] = (uint8_t)c0;
+            L[j + QK6_1/2] = (uint8_t)c1;
+            const float w0 = v0*v0;
+            const float w1 = v1*v1;
+            sumqx += w0*c0*(v0 - mn) + w1*c1*(v1 - mn);
+            sumq2 += w0*c0*c0 + w1*c1*c1;
+        }
+
+        const float df = sumq2 > 0.0f ? sumqx/sumq2 : fudge*d;
+        // Bit-twiddle FP16 so NaN payload matches ggml_compute_fp32_to_fp16.
+        yb->d = (ggml_half)fp32_to_fp16_ggml_host(df);
+        yb->m = (ggml_half)fp32_to_fp16_ggml_host(mn);
+
+        ref_pack_q6_0(L, yb->qs, yb->qh);
     }
 }
 
@@ -1340,6 +1386,36 @@ static void ref_quantize_q6_0_imatrix(void * dst, const float * src, int64_t nro
     }
 }
 
+// Local copy of quantize_row_q6_1_impl: make_qkx3 (nmax=63) + fudge.
+static void ref_quantize_q6_1_imatrix(void * dst, const float * src, int64_t nrows, int64_t n_per_row,
+        const float * imatrix) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_1);
+    for (int64_t irow = 0; irow < nrows; ++irow) {
+        const float * x = src + irow*n_per_row;
+        block_q6_1 * y = (block_q6_1 *)dst + irow*(n_per_row/QK6_1);
+
+        float sum_x2 = 0;
+        for (int64_t j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
+        float sigma2 = sum_x2/n_per_row;
+
+        float weight[QK6_1];
+        uint8_t L[QK6_1], Laux[QK6_1];
+        const int64_t nb = n_per_row/QK6_1;
+        for (int64_t ib = 0; ib < nb; ++ib) {
+            const float * xb = x + QK6_1*ib;
+            const float * qw = imatrix + QK6_1*ib;
+            for (int j = 0; j < QK6_1; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
+            float the_min;
+            float d = ref_make_qkx3_quants(QK6_1, 63, xb, weight, L, &the_min, Laux, -0.9f, 0.05f, 36, false);
+            // bit-twiddle FP16 (see Q5_1 imatrix ref): NaN payload must match.
+            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(fudge*d);
+            y[ib].m = (ggml_half)fp32_to_fp16_ggml_host(-the_min);
+
+            ref_pack_q6_0(L, y[ib].qs, y[ib].qh);
+        }
+    }
+}
+
 // Random-uniform fills.
 static void fill_random_uniform(float * dst, int64_t n, std::mt19937 & rng) {
     std::uniform_real_distribution<float> dist(-6.0f, 6.0f);
@@ -1782,6 +1858,10 @@ int main(int argc, char ** argv) {
                 false, nullptr, nullptr, true }, // OLS can yield NaN scale on degenerate blocks (payload is vendor-defined)
         { "q6_0-imatrix", GGML_TYPE_Q6_0, QK6_0, sizeof(block_q6_0), cuda_plain<GGML_TYPE_Q6_0>, ref_quantize_q6_0,
                 true, cuda_imatrix<GGML_TYPE_Q6_0>, ref_quantize_q6_0_imatrix, true },
+        { "q6_1", GGML_TYPE_Q6_1, QK6_1, sizeof(block_q6_1), cuda_plain<GGML_TYPE_Q6_1>, ref_quantize_q6_1,
+                false, nullptr, nullptr, true }, // OLS can yield NaN scale on degenerate blocks (payload is vendor-defined)
+        { "q6_1-imatrix", GGML_TYPE_Q6_1, QK6_1, sizeof(block_q6_1), cuda_plain<GGML_TYPE_Q6_1>, ref_quantize_q6_1,
+                true, cuda_imatrix<GGML_TYPE_Q6_1>, ref_quantize_q6_1_imatrix, true, true }, // +NaN m payload like Q5_1
         // --- Removable Q5_0 specs ---
         { "q5_0", GGML_TYPE_Q5_0, QK5_0, sizeof(block_q5_0), cuda_plain<GGML_TYPE_Q5_0>, ref_quantize_q5_0,
                 false, nullptr, nullptr },

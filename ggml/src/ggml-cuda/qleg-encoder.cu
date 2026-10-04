@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Bit-exact CUDA legacy GGUF quants (RN intrinsics, no FMA; host sigma2 in CPU order),
-// base family file: Q8_0, Q6_0, Q5_0, Q4_0, Q5_1, Q4_1 (kernels + drivers here) plus
+// base family file: Q8_0, Q6_0, Q6_1, Q5_0, Q4_0, Q5_1, Q4_1 (kernels + drivers here) plus
 // the shared helpers (qleg-encoder.cuh) used by qk-encoder.cu and iq-encoder.cu.
 // Family entry ggml_cuda_quantize_qleg(), routed from kt-encoder.cu like Joel's KS entry.
 // All plain encoders replay the CPU weighted-OLS refs in one thread per block;
@@ -540,6 +540,111 @@ static __global__ void quantize_q6_0_ols_kernel(
     pack_q6_0_device(L, y, ib);
 }
 
+// Q6 low nibbles + 2-bit qh pack for uint8_t L in [0,63] (Q6_1 kernels).
+// Same geometry as pack_q6_0_device; L element type differs (uint8_t).
+static __device__ void pack_q6_1_device(const uint8_t * L, block_q6_1 * y, int64_t ib) {
+    for (int j = 0; j < QK6_1/2; ++j) {
+        const uint8_t xi0 = L[j];
+        const uint8_t xi1 = L[j + QK6_1/2];
+        y[ib].qs[j] = (uint8_t)((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
+    }
+    for (int k = 0; k < QK6_1/4; ++k) {
+        const uint8_t a0 = L[k];
+        const uint8_t a1 = L[k + QK6_1/2];
+        const uint8_t b0 = L[k + QK6_1/4];
+        const uint8_t b1 = L[k + 3*(QK6_1/4)];
+        y[ib].qh[k] = (uint8_t)((a0 >> 4) | ((a1 >> 4) << 2)
+                              | (((b0 >> 4) | ((b1 >> 4) << 2)) << 4));
+    }
+}
+
+// --- Q6_1 plain (quantize_row_q6_1_ref replay: min/max, OLS w=v*v, fudge fallback) ---
+// One thread per block, serial CPU order, RN intrinsics only (never fuse).
+static __global__ void quantize_q6_1_kernel(
+        const float * __restrict__ x,
+        void * __restrict__ vy, const int64_t nblocks, const float fudge) {
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
+    }
+    const float * xb = x + ib*QK6_1;
+
+    float bmin = FLT_MAX;
+    float bmax = -FLT_MAX;
+    for (int j = 0; j < QK6_1; ++j) {
+        const float v = xb[j];
+        if (v < bmin) bmin = v;
+        if (v > bmax) bmax = v;
+    }
+
+    const float d0 = __fdiv_rn(__fsub_rn(bmax, bmin), 63.0f);
+    const float id = d0 ? __fdiv_rn(1.0f, d0) : 0.0f;
+
+    uint8_t L[QK6_1];
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK6_1/2; ++j) {
+        const float v0 = xb[j];
+        const float v1 = xb[j + QK6_1/2];
+        const float x0 = __fmul_rn(__fsub_rn(v0, bmin), id);
+        const float x1 = __fmul_rn(__fsub_rn(v1, bmin), id);
+
+        // MIN(63, (int)(x + 0.5f)) truncation toward zero, no lower clamp (matches ref).
+        int c0 = (int32_t)__fadd_rn(x0, 0.5f);
+        int c1 = (int32_t)__fadd_rn(x1, 0.5f);
+        c0 = c0 > 63 ? 63 : c0;
+        c1 = c1 > 63 ? 63 : c1;
+        L[j] = (uint8_t)c0;
+        L[j + QK6_1/2] = (uint8_t)c1;
+
+        const float w0 = __fmul_rn(v0, v0);
+        const float w1 = __fmul_rn(v1, v1);
+        const float q0 = (float)c0;
+        const float q1 = (float)c1;
+        sumqx = __fadd_rn(sumqx, __fadd_rn(__fmul_rn(__fmul_rn(w0, q0), __fsub_rn(v0, bmin)),
+                                           __fmul_rn(__fmul_rn(w1, q1), __fsub_rn(v1, bmin))));
+        sumq2 = __fadd_rn(sumq2, __fadd_rn(__fmul_rn(__fmul_rn(w0, q0), q0),
+                                           __fmul_rn(__fmul_rn(w1, q1), q1)));
+    }
+
+    const float d_final = sumq2 > 0.0f ? __fdiv_rn(sumqx, sumq2) : __fmul_rn(fudge, d0);
+
+    block_q6_1 * y = (block_q6_1 *)vy;
+    // bit-twiddle FP16 (see Q5_1 imatrix kernel): NaN-scale payload must match.
+    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(d_final)),
+                              __ushort_as_half(fp32_to_fp16_ggml(bmin)));
+
+    pack_q6_1_device(L, y, ib);
+}
+
+// --- Q6_1 imatrix via make_qkx3 (nmax=63, fudge) ---
+static __global__ void quantize_q6_1_imatrix_kernel(
+        const float * __restrict__ x, const float * __restrict__ qw, const float * __restrict__ sigma2,
+        void * __restrict__ vy, const int64_t base, const int64_t nblocks, const int32_t blocks_per_row,
+        const float fudge) {
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
+    }
+    const int64_t gb = base + ib;
+    const float * xb = x + ib*QK6_1;
+    const float * qb = qw + (int32_t)(gb % blocks_per_row)*QK6_1;
+    const float s2   = sigma2[gb / blocks_per_row];
+
+    float weight[QK6_1];
+    uint8_t L[QK6_1], Laux[QK6_1];
+    imatrix_weights_device(xb, qb, s2, weight, QK6_1);
+
+    float the_min;
+    const float d = make_qkx3_quants_device(QK6_1, 63, xb, weight, L, &the_min, Laux, -0.9f, 0.05f, 36, false);
+
+    block_q6_1 * y = (block_q6_1 *)vy;
+    // bit-twiddle FP16 (see Q5_1 imatrix kernel): NaN-scale payload must match.
+    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d))),
+                              __ushort_as_half(fp32_to_fp16_ggml(-the_min)));
+
+    pack_q6_1_device(L, y, ib);
+}
+
 // Shared chunked driver. block_size > 0 launches one thread per quant block
 // (all current legacy encoders use 256); block_size = 0 keeps the legacy
 // warp-per-block launch shape (qk threads, grid-stride kernels).
@@ -729,6 +834,19 @@ static size_t ggml_cuda_quantize_q6_0(const float * src, void * dst, int64_t nro
             quantize_q6_0_ols_kernel, "q6_0", ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0), 256);
 }
 
+// --- Q6_1 plain driver (min/max + OLS replay, w=v*v, fudge fallback) ---
+static size_t ggml_cuda_quantize_q6_1(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
+    return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row, QK6_1, sizeof(block_q6_1),
+            quantize_q6_1_kernel, "q6_1", ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_1), 256);
+}
+
+// --- Q6_1 imatrix driver (make_qkx3 nmax=63, fudge) ---
+static size_t ggml_cuda_quantize_q6_1_imatrix(const float * src, void * dst, int64_t nrows, int64_t n_per_row,
+        const float * imatrix) {
+    return ggml_cuda_quantize_imatrix_generic(src, dst, nrows, n_per_row, imatrix, QK6_1, sizeof(block_q6_1),
+            quantize_q6_1_imatrix_kernel, "q6_1_imatrix", ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_1), false);
+}
+
 // --- Q8_0 imatrix (weighted LS, not make_qx; row sigma2 in CPU order) ---
 static size_t ggml_cuda_quantize_q8_0_imatrix(const float * src, void * dst, int64_t nrows, int64_t n_per_row,
         const float * imatrix) {
@@ -753,6 +871,8 @@ size_t ggml_cuda_quantize_qleg(int device, ggml_type type, const float * src, vo
                                            : ggml_cuda_quantize_q8_0(s_src, s_dst, nrows, n_per_row); break;
             case GGML_TYPE_Q6_0: nb = s_im ? ggml_cuda_quantize_q6_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
                                            : ggml_cuda_quantize_q6_0(s_src, s_dst, nrows, n_per_row); break;
+            case GGML_TYPE_Q6_1: nb = s_im ? ggml_cuda_quantize_q6_1_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
+                                           : ggml_cuda_quantize_q6_1(s_src, s_dst, nrows, n_per_row); break;
             case GGML_TYPE_Q5_0: nb = s_im ? ggml_cuda_quantize_q5_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
                                            : ggml_cuda_quantize_q5_0(s_src, s_dst, nrows, n_per_row); break;
             case GGML_TYPE_Q4_0: nb = s_im ? ggml_cuda_quantize_q4_0_imatrix(s_src, s_dst, nrows, n_per_row, s_im)
