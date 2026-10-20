@@ -198,6 +198,7 @@ llama_build_and_test(test-chat-auto-parser.cpp WORKING_DIRECTORY ${PROJECT_SOURC
 llama_build_and_test(test-chat-template.cpp )
 llama_build_and_test(test-json-partial.cpp )
 llama_build_and_test(test-cpu-affinity.cpp )
+llama_build_and_test(test-cpu-power.cpp )
 if (GGML_NUMA_SHARD)
     llama_build_and_test(test-numa-upload.cpp)
     target_include_directories(test-numa-upload PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)

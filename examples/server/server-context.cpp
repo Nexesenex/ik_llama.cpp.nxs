@@ -254,6 +254,9 @@ static bool lora_scale_valid(double scale) {
 
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
+    if (params_base.power_sleep < 100) {
+        LOG_WRN("%s: --power-sleep is CLI-only and is ignored by llama-server; use --cpu-power for a stable cap\n", __func__);
+    }
 
     // without embeddings, only the last prompt token or the draft of a slot needs logits
     if (params_base.worst_graph_tokens == 0 && !params_base.embedding && !params_base.logits_all) {
