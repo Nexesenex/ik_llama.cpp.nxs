@@ -1470,6 +1470,7 @@ add_library(ggml
             ggml-backend.cpp
             ggml-moe-prefetch.cpp
             ggml-moe-prefetch.h
+            ggml-moe-provider.h
             ggml-quants.c
             ggml-quants.h
             ggml-utils.h
