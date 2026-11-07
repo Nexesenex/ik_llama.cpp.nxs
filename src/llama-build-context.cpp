@@ -2142,12 +2142,9 @@ llm_expert_gating_func_type   gating_op,
         ggml_build_forward_expand(graph, weights);
     }
 
-    llama_moe_cache_graph_detail::lookup_result cache_lookup;
-    if (!lctx.cparams.moe_cache_async) {
-        cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-                n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
-                /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
-    }
+    auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
+            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;

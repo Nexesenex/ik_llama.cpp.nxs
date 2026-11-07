@@ -75,8 +75,7 @@ static __device__ __forceinline__ float nt_group_sum(float x) {
 template <ggml_type T, int NW, bool FUSED, bool DUAL = false, bool R2 = false, int W = 32>
 __launch_bounds__(32*NW, 1)
 static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const char * __restrict__ vx_g, const void * __restrict__ vy,
-        float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const char * __restrict__ activation_map_data,
-        const void * __restrict__ bias_u, const void * __restrict__ bias_g,
+        float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g,
         uint64_t bias_nb1, int ncols_x, int nrows_x, int nrows_dst, int64_t row_size,
         uint64_t nb02, uint64_t nb12, uint64_t nb2, int64_t ids_nb0, ggml_unary_op unary_op, float limit) {
     if constexpr (W < 32) {
@@ -117,8 +116,7 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
         const int i2 = blockIdx.y;
         const int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
         if (i02 < 0) return;
-        const int activation = activation_map_data ? *(const int *)(activation_map_data + i2*sizeof(int)) : i2;
-        const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + activation*nb12);
+        const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + i2*nb12);
         const char * cu = vx_u + i02*nb02 + row*row_size;
         const char * cg = two ? cu + row_size : cu;
         const int nu = ncols_x/64;
@@ -141,8 +139,7 @@ static __global__ void nt_mul_mat_vec_1(const char * __restrict__ vx_u, const ch
     const int i2 = blockIdx.y;
     const int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
     if (i02 < 0) return;
-    const int activation = activation_map_data ? *(const int *)(activation_map_data + i2*sizeof(int)) : i2;
-    const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + activation*nb12);
+    const block_q8_1 * y = (const block_q8_1 *)((const char *)vy + i2*nb12);
     const char * cu = vx_u + i02*nb02 + row*row_size;
     const char * cg = FUSED ? vx_g + i02*nb02 + row*row_size : nullptr;
     const int nu = ncols_x/64;
@@ -230,17 +227,17 @@ static void nt_launch_1(const mmvq_args & a, cudaStream_t stream) {
     const dim3 grid((a.nrows_x + NW - 1)/NW, a.ne2, 1), block(32, NW, 1);
     const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
     if (a.vx_u && a.vx_g && a.unary_op == GGML_UNARY_OP_COUNT && a.dst_g) {
-        nt_mul_mat_vec_1<T, NW, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_1<T, NW, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
                 nullptr, nullptr, 0, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (fused) {
-        nt_mul_mat_vec_1<T, NW, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_1<T, NW, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, a.bias_g, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (a.nrows_x >= kNtR2MinRows) {
         const dim3 grid2((a.nrows_x + 2*NW - 1)/(2*NW), a.ne2, 1);
-        nt_mul_mat_vec_1<T, NW, false, false, true><<<grid2, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_1<T, NW, false, false, true><<<grid2, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else {
-        nt_mul_mat_vec_1<T, NW, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_1<T, NW, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     }
 }
@@ -274,8 +271,7 @@ static __device__ __forceinline__ void nt_dot64_n(const char * __restrict__ cx, 
 template <ggml_type T, int NW, int NC, bool FUSED, bool DUAL = false>
 __launch_bounds__(32*NW, 4)
 static __global__ void nt_mul_mat_vec_n(const char * __restrict__ vx_u, const char * __restrict__ vx_g, const void * __restrict__ vy,
-        float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const char * __restrict__ activation_map_data,
-        const void * __restrict__ bias_u, const void * __restrict__ bias_g,
+        float * __restrict__ dst, float * __restrict__ dst_g, const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g,
         uint64_t bias_nb1, int ncols_x, int nrows_x, int nrows_y, int nrows_dst, int64_t row_size,
         uint64_t nb02, uint64_t nb12, uint64_t nb2, int64_t ids_nb0, ggml_unary_op unary_op, float limit) {
     const int row = blockIdx.x*NW + threadIdx.y, lane = threadIdx.x;
@@ -283,8 +279,7 @@ static __global__ void nt_mul_mat_vec_n(const char * __restrict__ vx_u, const ch
     const int i2 = blockIdx.y;
     const int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
     if (i02 < 0) return;
-    const int activation = activation_map_data ? *(const int *)(activation_map_data + i2*sizeof(int)) : i2;
-    const char * ybase = (const char *)vy + activation*nb12;
+    const char * ybase = (const char *)vy + i2*nb12;
     const char * cu = vx_u + i02*nb02 + row*row_size;
     const char * cg = FUSED ? vx_g + i02*nb02 + row*row_size : nullptr;
     const int nu = ncols_x/64;
@@ -320,13 +315,13 @@ static void nt_launch_n(const mmvq_args & a, cudaStream_t stream) {
     const dim3 grid((a.nrows_x + NW - 1)/NW, a.ne2, 1), block(32, NW, 1);
     const bool fused = a.vx_u && a.vx_g && a.unary_op != GGML_UNARY_OP_COUNT;
     if (a.vx_u && a.vx_g && a.unary_op == GGML_UNARY_OP_COUNT && a.dst_g) {
-        nt_mul_mat_vec_n<T, NW, NC, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_n<T, NW, NC, true, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, a.dst_g, a.ids_data,
                 nullptr, nullptr, 0, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else if (fused) {
-        nt_mul_mat_vec_n<T, NW, NC, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_n<T, NW, NC, true><<<grid, block, 0, stream>>>((const char *)a.vx_u, (const char *)a.vx_g, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, a.bias_g, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     } else {
-        nt_mul_mat_vec_n<T, NW, NC, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data, a.activation_map_data,
+        nt_mul_mat_vec_n<T, NW, NC, false><<<grid, block, 0, stream>>>((const char *)a.vx_u, nullptr, a.vy, a.dst, nullptr, a.ids_data,
                 a.bias_u, nullptr, a.bias_nb1, a.ncols_x, a.nrows_x, a.nrows_y, a.nrows_dst, row_size, a.nb02, a.nb12, a.nb2, a.ids_nb0, a.unary_op, a.limit);
     }
 }

@@ -293,8 +293,3 @@ endif()
 
 # DeepSeek-V4 HC pre-mix chain (-cuda dsv4-hc, on by default): CUDA vs CPU, fused epilogue bitwise vs the two-kernel path (needs a GPU)
 llama_build(test-hc-epilogue.cpp)
-
-add_executable(test-moe-cache-slots test-moe-cache-slots.cpp)
-target_include_directories(test-moe-cache-slots PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
-target_link_libraries(test-moe-cache-slots PRIVATE ggml)
-add_test(NAME test-moe-cache-slots COMMAND $<TARGET_FILE:test-moe-cache-slots>)

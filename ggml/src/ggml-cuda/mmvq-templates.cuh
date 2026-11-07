@@ -283,24 +283,17 @@ static __device__ void k_fused_mul_mat_vec_q(
             float r;
             if (unary_op == GGML_UNARY_OP_SWIGLU_OAI && !bias_u) {
                 constexpr float alpha = 1.702f;
-                constexpr float oai_limit = 7.0f;
-                g = fminf(g, oai_limit);
-                u = fmaxf(fminf(u, oai_limit), -oai_limit);
-                g = g / (1.0f + expf(-g * alpha));
-                if (limit > 1e-6f) {
-                    g = fminf(g, limit);
-                }
-                r = g * (1.0f + u);
+                constexpr float limit = 7.0f;
+                g = fminf(g, limit);
+                u = fmaxf(fminf(u, limit), -limit);
+                r = g / (1.0f + expf(-g * alpha)) * (1.0f + u);
             } else {
             switch (unary_op) {
                 case GGML_UNARY_OP_SILU:
                     {
                         g = g/(1 + expf(-g));
-                        if (limit > 1e-6f) {
-                            g = fminf(g, limit);
-                            u = fmaxf(-limit, fminf(limit, u));
-                        }
-                        r = u*g;
+                        g = min(g, limit);
+                        r = max(-limit, min(limit, u))*g;
                     }break;
                 case GGML_UNARY_OP_RELU: r = fmaxf(g, 0.0f) * u; break;
                 case GGML_UNARY_OP_GELU: {

@@ -10,7 +10,6 @@ struct mmvq_args {
     const void * vy;
     float      * dst;
     const char * ids_data;
-    const char * activation_map_data;
     const int    ncols_x;
     const int    nrows_x;
     const int    nrows_y;
@@ -42,11 +41,11 @@ struct mmvq_args {
 
     __device__ const char * input() const {
         const int slot = broadcast ? blockIdx.y % broadcast : blockIdx.y;
-        const int activation = activation_map_data ? *(const int *)(activation_map_data + blockIdx.y*sizeof(int)) : slot;
-        return (const char *)vy + activation*nb12 + blockIdx.z*input_nb_token;
+        return (const char *)vy + slot*nb12 + blockIdx.z*input_nb_token;
     }
 
     __device__ float * output() const {
         return (float *)((char *)dst + blockIdx.y*nb2 + blockIdx.z*dst_nb_token);
     }
 };
+
