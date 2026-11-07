@@ -4,6 +4,7 @@
 #include "llama-model.h"
 #include "llama-context.h"
 #include "llama-moe-cache-ffn.h"
+#include "llama-moe-cache-lru.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-policy.h"
 #include "llama-delta-net.h"
@@ -2235,7 +2236,8 @@ llm_expert_gating_func_type   gating_op,
     // the hybrid rejected must run the stock FFN graph instead of the blocking
     // cache path: the async copy callback is not installed, so a legacy lookup
     // would otherwise observe unfilled slot-map entries.
-    if (!lctx.cparams.moe_cache_async) {
+    if (llama_moe_cache_detail::legacy_lookup_allowed(lctx.moe_cache != nullptr,
+            lctx.cparams.moe_cache_async, !lctx.lora_adapters.empty())) {
         cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
                 n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
                 /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
