@@ -2179,9 +2179,16 @@ llm_expert_gating_func_type   gating_op,
         }
     }
 
-    auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
-            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
+    llama_moe_cache_graph_detail::lookup_result cache_lookup;
+    // In async mode the CUDA hybrid executor owns eligible layers.  Layers that
+    // the hybrid rejected must run the stock FFN graph instead of the blocking
+    // cache path: the async copy callback is not installed, so a legacy lookup
+    // would otherwise observe unfilled slot-map entries.
+    if (!lctx.cparams.moe_cache_async) {
+        cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
+                n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+                /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
+    }
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;
