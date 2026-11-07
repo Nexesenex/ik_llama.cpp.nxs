@@ -55,6 +55,8 @@ add_library(llama
             llama-moe-cache.h
             llama-moe-cache.cpp
             llama-lora.cpp
+            llama-moe-cache-ffn.h
+            llama-moe-cache-ffn.cpp
             llama-model.h
             llama-model.cpp
             llama-reload-info.h
