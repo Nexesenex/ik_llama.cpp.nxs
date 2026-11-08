@@ -3379,8 +3379,7 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
             CUDA_CHECK_OOM(cudaGetLastError());
             ++node_n;
         } else {
-            ggml_cuda_op_mul_mat_q(ctx, src0, src1, dst, (const char *)src0->data, nullptr, src1_quantized.get(), (float *)dst->data,
-                    0, src0->ne[1], src1->ne[1], ne10_padded, stream);
+            ggml_cuda_mul_mat_q_id(ctx, src0, src1, nullptr, dst, nullptr, src1_quantized.get());
             CUDA_CHECK_OOM(cudaGetLastError());
         }
     }
@@ -3432,8 +3431,7 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
                 ggml_cuda_mul_mat_q_nt_aec(ctx, dst->src[0], src1, dst, src1_quantized.get(), ne10_padded, aecn);
                 ++node_n;
             } else {
-                ggml_cuda_op_mul_mat_q(ctx, dst->src[0], src1, dst, (const char *)dst->src[0]->data, nullptr, src1_quantized.get(),
-                        (float *)dst->data, 0, dst->src[0]->ne[1], src1->ne[1], ne10_padded, stream);
+                ggml_cuda_mul_mat_q_id(ctx, dst->src[0], src1, nullptr, dst, nullptr, src1_quantized.get());
             }
         }
         CUDA_CHECK_OOM(cudaGetLastError());
