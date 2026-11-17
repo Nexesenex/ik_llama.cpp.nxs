@@ -8,7 +8,7 @@
 #include <utility>
 
 ggml_cgraph * llm_build_context::build_bailingmoe3() {
-    const bool tp_mode = model.split_mode == LLAMA_SPLIT_MODE_GRAPH;
+    const bool tp_mode = model.split_mode == LLAMA_SPLIT_MODE_GRAPH || model.split_mode == LLAMA_SPLIT_MODE_ATTN;
 #ifdef GGML_USE_VULKAN
     const bool use_f32_attn_precision = true;
 #else
