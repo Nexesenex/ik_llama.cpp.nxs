@@ -1,6 +1,11 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-mma-f16-interface.cuh"
 
+// KV cache types that the MMA decode path can stage and expand without a global conversion to f16.
+static inline bool fattn_mma_stageable(const ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0;
+}
+
 static __global__ void k_repack_q(int nelements, int ne0, int ne0_1, const float * src, float * dst1, float * dst2) {
     int i = blockDim.x * blockIdx.x + threadIdx.x;
     if (i >= nelements) {
@@ -149,7 +154,7 @@ static void glm45_flash_attention(ggml_backend_cuda_context & ctx, ggml_tensor *
     pack_glm45_result(&fa1, &fa2, dst, ctx.stream());
 }
 
-template <int D, int ncols1, int ncols2>
+template <int D, int ncols1, int ncols2, bool allow_asym = false>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_kv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if constexpr ((D == 128 || D == 256) && ncols1 <= 32) {
         const ggml_tensor * K = dst->src[1];
@@ -157,15 +162,31 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_kv(ggml_backend_cuda_context
         // With fewer K/V rows the conversion to f16 can be faster.
         constexpr int min_rows_unpack = 8192;
         if ((dst->src[6] || ggml_nrows(K) >= min_rows_unpack) && dst->src[0]->ne[1] <= 32 &&
-                K->type == V->type && cp_async_available(ggml_cuda_info().devices[ctx.device].cc)) {
-            if (K->type == GGML_TYPE_Q8_0) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0>(ctx, dst);
-                return;
+                fattn_mma_stageable(K->type) && fattn_mma_stageable(V->type) &&
+                (allow_asym || K->type == V->type) &&
+                cp_async_available(ggml_cuda_info().devices[ctx.device].cc)) {
+            if constexpr (allow_asym) {
+                if (K->type == GGML_TYPE_Q8_0) {
+                    if (V->type == GGML_TYPE_Q8_0) {
+                        ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
+                    }
+                } else {
+                    if (V->type == GGML_TYPE_Q8_0) {
+                        ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst);
+                    } else {
+                        ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                    }
+                }
+            } else {
+                if (K->type == GGML_TYPE_Q8_0) {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                } else {
+                    ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                }
             }
-            if (K->type == GGML_TYPE_Q4_0) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q4_0>(ctx, dst);
-                return;
-            }
+            return;
         }
     }
     ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2>(ctx, dst);
@@ -176,7 +197,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
     if (Q->ne[1] <= 8/ncols2) {
-        ggml_cuda_flash_attn_ext_mma_f16_switch_kv<D, 8/ncols2, ncols2>(ctx, dst);
+        ggml_cuda_flash_attn_ext_mma_f16_switch_kv<D, 8/ncols2, ncols2, true>(ctx, dst);
         return;
     }
 
