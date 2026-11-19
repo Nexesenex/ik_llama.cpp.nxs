@@ -240,6 +240,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float fa_offset,
         const int ne02,
         const int stride_KV,
+        const int stride_V,
         const int stride_mask,
         half2        * const __restrict__ tile_K,
         half2        * const __restrict__ tile_K_end,
@@ -271,9 +272,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     char * raw_K = (char *) tile_K_end;
     char * raw_V = raw_K + raw_bytes;
     if constexpr (type_KV == GGML_TYPE_F16) {
-        flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_KV, tile_V, stride_KV);
+        flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
     } else {
-        flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, k_VKQ_0, stride_KV, raw_V);
+        flash_attn_ext_f16_stage_tile<D, type_KV, KQ_per_iter, nwarps>(V_h2, k_VKQ_0, stride_V, raw_V);
         flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps, np>(K_h2, stride_KV, raw_K, tile_K);
     }
 #else
@@ -551,10 +552,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
     if constexpr (type_KV != GGML_TYPE_F16) {
-        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps, np>(V_h2, stride_KV, raw_V, tile_V);
+        flash_attn_ext_f16_expand_tile<D, type_KV, KQ_per_iter, nwarps, np>(V_h2, stride_V, raw_V, tile_V);
     }
 #else
-    flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_KV, tile_V, stride_KV);
+    flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
     __syncthreads();
 #endif // CP_ASYNC_AVAILABLE
 
@@ -588,7 +589,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     GGML_UNUSED(Q_f2); GGML_UNUSED(K_h2); GGML_UNUSED(V_h2);
     GGML_UNUSED(mask_h2); GGML_UNUSED(rel_bias); GGML_UNUSED(dstk); GGML_UNUSED(dstk_fixup);
     GGML_UNUSED(scale); GGML_UNUSED(slope); GGML_UNUSED(logit_softcap);
-    GGML_UNUSED(ne02); GGML_UNUSED(stride_KV);
+    GGML_UNUSED(ne02); GGML_UNUSED(stride_KV); GGML_UNUSED(stride_V);
     GGML_UNUSED(stride_mask); GGML_UNUSED(tile_K);
     GGML_UNUSED(tile_K_end); GGML_UNUSED(tile_mask); GGML_UNUSED(Q_B);
     GGML_UNUSED(VKQ_C); GGML_UNUSED(KQ_max); GGML_UNUSED(KQ_rowsum);
@@ -616,6 +617,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int stride_Q1,
         const int stride_Q2,
         const int stride_KV,
+        const int stride_V,
         const int stride_mask,
         const int jt,
         const int h0,
@@ -751,13 +753,13 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         constexpr bool last_iter = false;
         flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, use_rel_bias, needs_fixup, is_fixup, last_iter>
             (Q_f2, K_h2, V_h2, mask_h2, rel_bias, bias_cols, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-             ne02, stride_KV, stride_mask, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0);
+             ne02, stride_KV, stride_V, stride_mask, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0);
     }
     { // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
         constexpr bool last_iter = true;
         flash_attn_ext_f16_iter<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, use_rel_bias, needs_fixup, is_fixup, last_iter>
             (Q_f2, K_h2, V_h2, mask_h2, rel_bias, bias_cols, dstk, dstk_fixup, scale, slope, logit_softcap, fa_offset,
-             ne02, stride_KV, stride_mask, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0_stop-1);
+             ne02, stride_KV, stride_V, stride_mask, tile_K, tile_K_end, tile_mask, Q_B, VKQ_C, KQ_max, KQ_rowsum, kb0_stop-1);
     }
 
     // With cp_async there is no __syncthreads at the end of the iter,
@@ -1054,7 +1056,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     GGML_UNUSED(mask_h2); GGML_UNUSED(rel_bias); GGML_UNUSED(dstk); GGML_UNUSED(dstk_fixup);
     GGML_UNUSED(scale); GGML_UNUSED(slope); GGML_UNUSED(logit_softcap);
     GGML_UNUSED(ne01); GGML_UNUSED(ne02); GGML_UNUSED(stride_Q1);
-    GGML_UNUSED(stride_Q2); GGML_UNUSED(stride_KV); GGML_UNUSED(stride_mask);
+    GGML_UNUSED(stride_Q2); GGML_UNUSED(stride_KV); GGML_UNUSED(stride_V); GGML_UNUSED(stride_mask);
     GGML_UNUSED(jt); GGML_UNUSED(h0); GGML_UNUSED(kb0_start); GGML_UNUSED(kb0_stop);
     NO_DEVICE_CODE;
 #endif // INT8_MMA_AVAILABLE
@@ -1109,6 +1111,7 @@ static __global__ void flash_attn_mma_ext_f16(
     const int stride_Q1   = nb01 / sizeof(float2);
     const int stride_Q2   = nb02 / sizeof(float2);
     const int stride_KV   = f16_KV ? nb11 / sizeof(half2) : nb11;
+    const int stride_V    = f16_KV ? nb21 / sizeof(half2) : nb21;
     const int stride_mask = nb31 / sizeof(half2);
 
     const int iter_k = ne11 / FATTN_KQ_STRIDE;
@@ -1133,7 +1136,7 @@ static __global__ void flash_attn_mma_ext_f16(
 
         const float2 * Q_f2    = (const float2 *) (Q + nb02* channel*ncols2);
         const half2  * K_h2    = (const half2  *) (K + nb12*(channel*ncols2 / gqa_ratio));
-        const half2  * V_h2    = (const half2  *) (V + nb12*(channel*ncols2 / gqa_ratio)); // K and V have same shape
+        const half2  * V_h2    = (const half2  *) (V + nb22*(channel*ncols2 / gqa_ratio)); // V uses its own head stride.
         const half2  * mask_h2 = ncols2 > 1 || mask ? (const half2  *) mask + int64_t(nb31/sizeof(half2))*jt*ncols1 : nullptr;
         float2       * dstk    = ((float2 *) dst) + channel*(ncols2 * D/2);
         const float  * sinks_f = sinks ? (const float *) sinks + channel * ncols2 : nullptr;
@@ -1153,12 +1156,12 @@ static __global__ void flash_attn_mma_ext_f16(
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, use_rel_bias, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h2, sinks_f, rel_bias, dstk, dst_meta, scale, slope, logit_softcap, fa_offset,
-                 ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
+                 ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_V, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is working on the beginning of a tile.
             flash_attn_ext_f16_process_tile<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, use_rel_bias, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h2, sinks_f, rel_bias, dstk, dst_meta, scale, slope, logit_softcap, fa_offset,
-                 ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
+                 ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_V, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
         }
 
         kbc += iter_k;
@@ -1177,7 +1180,7 @@ static __global__ void flash_attn_mma_ext_f16(
 
     const float2 * Q_f2    = (const float2 *) (Q + nb02* channel*ncols2);
     const half2  * K_h2    = (const half2  *) (K + nb12*(channel*ncols2 / gqa_ratio));
-    const half2  * V_h2    = (const half2  *) (V + nb12*(channel*ncols2 / gqa_ratio)); // K and V have same shape
+    const half2  * V_h2    = (const half2  *) (V + nb22*(channel*ncols2 / gqa_ratio)); // V uses its own head stride.
     const half2  * mask_h2 = ncols2 > 1 || mask ? (const half2  *) mask + (nb31/sizeof(half2))*jt*ncols1 : nullptr;
     float2       * dstk    = ((float2 *) dst) + channel*(ncols2 * D/2);
     const float  * sinks_f = sinks ? (const float *) sinks + channel*ncols2 : nullptr;
@@ -1195,7 +1198,7 @@ static __global__ void flash_attn_mma_ext_f16(
     constexpr bool needs_fixup = false;
     flash_attn_ext_f16_process_tile<D, ncols1, ncols2, nwarps, KQ_per_iter, ntiles, type_KV, use_logit_softcap, use_rel_bias, needs_fixup, is_fixup>
         (Q_f2, K_h2, V_h2, mask_h2, sinks_f, rel_bias, dstk, dst_meta, scale, slope, logit_softcap, fa_offset,
-         ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
+         ne01, ne02, stride_Q1, stride_Q2, stride_KV, stride_V, stride_mask, jt, channel*ncols2, kb0_start_kernel, kb0_stop_kernel);
 #else
     GGML_UNUSED(Q); GGML_UNUSED(K); GGML_UNUSED(V); GGML_UNUSED(mask); GGML_UNUSED(sinks); GGML_UNUSED(rel_bias);
     GGML_UNUSED(dst); GGML_UNUSED(dst_meta); GGML_UNUSED(scale);
