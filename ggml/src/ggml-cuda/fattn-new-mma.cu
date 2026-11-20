@@ -2339,7 +2339,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
 
     if constexpr ((use_sparse && DKQ == 256 && DV == 256) || (!use_sparse &&
             ((ncols1 == 1 && DKQ == 256 && DV == 256 && ncols2 == 8 && !is_mla) ||
-             (ncols1 == 1 && DKQ == 128 && DV == 128 && ncols2 == 16) ||
+             (ncols1 == 1 && DKQ == 128 && DV == 128 && !is_mla && (ncols2 == 8 || ncols2 == 16)) ||
              (DKQ == 512 && DV == 512 && !is_mla && ((ncols1*ncols2 == 16 && ncols2 >= 4) || (ncols1*ncols2 == 32 && ncols2 >= 8))) ||
              (ncols1 == 1 && DKQ == 576 && DV == 512 && ncols2 == 16 && is_mla)))) {
         const ggml_tensor * K = dst->src[1];
