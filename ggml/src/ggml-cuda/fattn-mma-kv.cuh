@@ -33,6 +33,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
         const void * kv, int row0, int stride, half2 * tile, int k0 = 0, const int * kv_idx = nullptr) {
 #ifdef CP_ASYNC_AVAILABLE
     constexpr int row_bytes = fattn_mma_raw_row_bytes<type_KV>(D);
+    static_assert(row_bytes <= 4*tile_stride, "raw KV row does not fit in the shared tile");
     half2 * warp_tile = tile + threadIdx.y*rows*tile_stride;
     char * raw = (char *)(warp_tile + rows*tile_stride) - rows*row_bytes;
     const char * src = (const char *)kv + int64_t(row0 + threadIdx.y*rows)*stride + fattn_mma_raw_row_bytes<type_KV>(k0);
@@ -72,6 +73,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_inplace(
         half2 * tile) {
 #ifdef CP_ASYNC_AVAILABLE
     constexpr int row_bytes = fattn_mma_raw_row_bytes<type_KV>(D);
+    static_assert(row_bytes <= 4*tile_stride, "raw KV row does not fit in the shared tile");
     half2 * warp_tile = tile + threadIdx.y*rows*tile_stride;
     char * raw = (char *)(warp_tile + rows*tile_stride) - rows*row_bytes;
     constexpr int chunks = (D+127)/128;
