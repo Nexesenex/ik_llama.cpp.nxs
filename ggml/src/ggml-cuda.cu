@@ -13,6 +13,9 @@
 //#include "ggml-impl.h"
 #include "ggml-utils.h"
 
+#include <cerrno>
+#include <cstdlib>
+
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/arange.cuh"
@@ -683,7 +686,7 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 //static std::atomic<int> ggml_cuda_lock_counter;
 static int ggml_cuda_lock_counter = 0;
-static std::string ggml_cuda_user_cslq; // User-provided CUDA_SCALE_LAUNCH_QUEUES from -cuda cslq=X
+static bool ggml_cuda_cslq_set_by_api = false; // CUDA_SCALE_LAUNCH_QUEUES was set via ggml_backend_cuda_set_cslq()
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device, const void * model) :
     device(device), name(GGML_CUDA_NAME + std::to_string(device)), model(model) {
@@ -1357,17 +1360,6 @@ GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     static bool ggml_backend_cuda_buffer_type_initialized = false;
 
     if (!ggml_backend_cuda_buffer_type_initialized) {
-
-        // CUDA_SCALE_LAUNCH_QUEUES controls the CUDA command buffer size.
-        // It can be set externally (env var), via -cuda cslq=X (ggml_backend_cuda_set_cslq),
-        // or defaults to 1x (no scaling). See PR: https://github.com/ggml-org/llama.cpp/pull/19042
-        if (getenv("CUDA_SCALE_LAUNCH_QUEUES") == nullptr) {
-#ifdef _WIN32
-            _putenv_s("CUDA_SCALE_LAUNCH_QUEUES", "1x");
-#else
-            setenv("CUDA_SCALE_LAUNCH_QUEUES", "1x", 0);
-#endif // _WIN32
-        }
 
         for (int i = 0; i < GGML_CUDA_MAX_DEVICES; i++) {
             ggml_backend_cuda_buffer_types[i] = {
@@ -7724,34 +7716,51 @@ GGML_CALL int ggml_backend_cuda_reg_devices() {
 }
 
 GGML_CALL void ggml_backend_cuda_set_cslq(const char * cslq) {
-    if (cslq && strlen(cslq) > 0) {
-        // Normalize: accept "2" or "2x", always store as "Nx"
-        std::string val = cslq;
-        if (!val.empty() && val.back() == 'x') {
-            val.pop_back();
-        }
-        // Validate it's a positive integer
-        bool valid = !val.empty();
-        for (char c : val) {
-            if (!isdigit(c)) { valid = false; break; }
-        }
-        if (!valid) {
-            GGML_CUDA_LOG_WARN("%s: invalid cslq value '%s' - expected a number >= 1, e.g. '2', '4', '2x', '4x'. Ignored.\n", __func__, cslq);
-            return;
-        }
-        int numeric = std::stoi(val);
-        if (numeric < 1) {
-            GGML_CUDA_LOG_WARN("%s: cslq value '%s' must be >= 1. Ignored.\n", __func__, cslq);
-            return;
-        }
-        val += 'x'; // Normalize to "Nx" format
-
-        ggml_cuda_user_cslq = val;
-#ifdef _WIN32
-        _putenv_s("CUDA_SCALE_LAUNCH_QUEUES", val.c_str());
-#else
-        setenv("CUDA_SCALE_LAUNCH_QUEUES", val.c_str(), 0);
-#endif
-        GGML_CUDA_LOG_INFO("%s: CUDA_SCALE_LAUNCH_QUEUES=%s (from '%s')\n", __func__, val.c_str(), cslq);
+    if (!cslq || !*cslq) {
+        return;
     }
+
+    // Normalize: accept "2" or "2x", always use "Nx"
+    std::string val = cslq;
+    if (val.back() == 'x' || val.back() == 'X') {
+        val.pop_back();
+    }
+
+    bool valid = !val.empty();
+    for (unsigned char c : val) {
+        if (!isdigit(c)) {
+            valid = false;
+            break;
+        }
+    }
+    if (!valid) {
+        GGML_CUDA_LOG_WARN("%s: invalid cslq value '%s' - expected a number >= 1, e.g. '2', '4', '2x', '4x'. Ignored.\n", __func__, cslq);
+        return;
+    }
+
+    errno = 0;
+    char * end = nullptr;
+    const long numeric = std::strtol(val.c_str(), &end, 10);
+    if (errno == ERANGE || end == val.c_str() || *end != '\0' || numeric < 1) {
+        GGML_CUDA_LOG_WARN("%s: cslq value '%s' must be a positive number. Ignored.\n", __func__, cslq);
+        return;
+    }
+
+    // An externally set environment variable keeps precedence over -cuda cslq.
+    const char * existing = getenv("CUDA_SCALE_LAUNCH_QUEUES");
+    if (!ggml_cuda_cslq_set_by_api && existing != nullptr) {
+        GGML_CUDA_LOG_INFO("%s: CUDA_SCALE_LAUNCH_QUEUES is already set, keeping '%s' (ignoring '%s')\n",
+                           __func__, existing, cslq);
+        return;
+    }
+
+    val = std::to_string(numeric) + 'x'; // Normalize to "Nx" format
+
+#ifdef _WIN32
+    _putenv_s("CUDA_SCALE_LAUNCH_QUEUES", val.c_str());
+#else
+    setenv("CUDA_SCALE_LAUNCH_QUEUES", val.c_str(), 1);
+#endif
+    ggml_cuda_cslq_set_by_api = true;
+    GGML_CUDA_LOG_INFO("%s: CUDA_SCALE_LAUNCH_QUEUES=%s (from '%s')\n", __func__, val.c_str(), cslq);
 }
