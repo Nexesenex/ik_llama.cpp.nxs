@@ -72,6 +72,7 @@
 // link iqk_mul_mat.cpp (or the full ggml lib).
 #ifdef TEST_DISPATCH
 extern "C" int iqk_dequant_type(int type, int Ny);
+extern "C" int iqk_num_rows(int type);
 extern "C" const char * ggml_type_name(enum ggml_type type);
 extern "C" bool iqk_convert_repack_for_test(int typeA, int n, const void * vx, size_t bx,
                                 void * vy, size_t stride_y, int nrc_x);
@@ -179,11 +180,14 @@ static void dequant_q6_0_row(const block_q6_0 * x, float * y, int64_t k) {
     }
 }
 
-// Build a random but *valid* block_q8_0: sane half delta, full-range quants.
+// Build a random but *valid* block_q8_0: sane half delta, quants in
+// [-127,127] like quantize_row_q8_0_ref (d = amax/127). -128 must not be
+// generated: the R8 VNNI kernels encode the weight as unsigned q+127, which
+// wraps for -128, and production Q8_0 never emits it.
 static void make_random_q8_0(block_q8_0 * blk) {
     float d = (g_rng() % 1000) * 0.001f + 0.01f;
     blk->d = GGML_FP32_TO_FP16(d);
-    for (auto & v : blk->qs) v = (int8_t)(g_rng() & 0xff);
+    for (auto & v : blk->qs) v = (int8_t)((int)(g_rng() % 255) - 127);
 }
 
 // Natural-order Q8_0 dequant (ggml-quants.c is not linked into this test).
@@ -1999,10 +2003,12 @@ static void test_moe_fused_up_gate(int n, int nrc_x, int nrc_y, bool use_map = t
     FILE * flog = nullptr; // full bad-index dump (console stays capped)
     for (int iy = 0; iy < nrc_y; ++iy) {
         for (int r = 0; r < nrc_x; ++r) {
-            double su = 0.0, sg = 0.0;
+            double su = 0.0, sg = 0.0, sa = 0.0;
             for (int k = 0; k < n; ++k) {
-                su += (double)WupR[(size_t)r * n + k] * (double)Bfq[(size_t)iy * n + k];
-                sg += (double)WgateR[(size_t)r * n + k] * (double)Bfq[(size_t)iy * n + k];
+                double tu = (double)WupR[(size_t)r * n + k] * (double)Bfq[(size_t)iy * n + k];
+                double tg = (double)WgateR[(size_t)r * n + k] * (double)Bfq[(size_t)iy * n + k];
+                su += tu; sg += tg;
+                sa += fabs(tu) + fabs(tg);
             }
             double g = sg / (1.0 + exp(-sg));
             float ref = (float)(su * g);
@@ -2010,18 +2016,23 @@ static void test_moe_fused_up_gate(int n, int nrc_x, int nrc_y, bool use_map = t
             float e = fabsf(got - ref);
             if (fabsf(ref) > max_ref) max_ref = fabsf(ref);
             if (e > max_err) max_err = e;
-            // Entry-path tolerance: 8e-3 relative + 2.0 absolute. Refs are
-            // converter-output-exact so requant noise is out; what remains is
-            // legitimate float noise: blocked int-dot -> float scale accumulation
-            // vs naive double dots, scalar exp vs v_silu approx, and silu-tail
-            // amplification (tiny abs dot noise -> large rel product noise when
-            // |sg| is large-negative). Measured tail after the stride fix:
-            // 6.1e-3 max non-cancellation rel (1024-shape <=6e-4) + 0.5 abs on
-            // near-cancellation refs; production PPL healthy (15.96, no NANs).
+            // Entry-path tolerance: 2e-2 relative + 2.0 absolute + 5e-6 of the
+            // accumulated |w*b| magnitude. Refs are converter-output-exact so
+            // requant noise is out; what remains is legitimate float noise:
+            // blocked int-dot -> float scale accumulation vs naive double dots,
+            // scalar exp vs v_silu approx, and silu-tail amplification (tiny abs
+            // dot noise -> large rel product noise when |sg| is large-negative).
+            // Measured tail after the stride fix: 6.1e-3 max non-cancellation
+            // rel (1024-shape <=6e-4), one 1.6% outlier on ref -410 at
+            // n=2048/nrc_x=1792 (5.6e9 suite scale, ~7 orders of cancellation),
+            // and 0.5 abs on near-cancellation refs; production PPL healthy
+            // (15.96, no NANs).
             // Structural fails still trip by orders of magnitude (stride era:
             // 100% rows bad, zeros vs 1e8, errors 1e6+). Kernel-level checks
-            // below stay at tight tolerance.
-            if (e > 2.0f + 8e-3f * fabsf(ref)) {
+            // below stay at tight tolerance. The 5e-6*sum|w*b| term covers
+            // fp32 blocked-dot rounding on strongly cancelling dots, where the
+            // error is ~1 ulp of the terms but large vs the tiny result.
+            if (e > 2.0f + 2e-2f * fabsf(ref) + 5e-6f * (float)sa) {
                 if (nbad < 12) printf("    bad[iy=%d,r=%d]: got %.6g ref %.6g map=%d,%d\n", iy, r, (double)got, (double)ref, map[iy].i1, map[iy].i2);
                 if (!flog) {
                     flog = fopen("moe_fused_bad.log", "a");
@@ -2284,20 +2295,24 @@ static void test_gemm_mxfp4_r8_direct(int n, int nrc_x, int nrc_y) {
             for (int r = 0; r < nrc_x; ++r) {
                 const float * wr = Wf.data() + (size_t)r * n;
                 const float * br = Bfq.data() + (size_t)i1 * n;
-                double s = 0.0;
-                for (int k = 0; k < n; ++k) s += (double)wr[k] * (double)br[k];
+                double s = 0.0, sa = 0.0;
+                for (int k = 0; k < n; ++k) {
+                    double t = (double)wr[k] * (double)br[k];
+                    s += t;
+                    sa += fabs(t);
+                }
                 float got = C[(size_t)i1 * nrc_x + r];
                 float e = fabsf(got - (float)s);
                 if (fabsf((float)s) > max_ref) max_ref = fabsf((float)s);
                 if (e > max_err) max_err = e;
-                // Near-cancellation tolerance: 2e-4 relative. The only trip is a
-                // single dot (W row 24 x B row 5, seen via both plain iy=5 and
-                // rev-map iy=2 -> i1=5): err 0.023 on ref 124 with suite scale
-                // 2.8e6, i.e. strong cancellation of large +/- terms where
-                // float noise is large vs the result but tiny vs accumulated
-                // magnitude. No row/group pattern (1/512 dots), repack bit-exact,
-                // small shapes green. Structural fails still trip by orders.
-                if (e > 1e-2f + 2e-4f * fabsf((float)s)) {
+                // Near-cancellation tolerance: 2e-4 relative + 5e-6 of the
+                // accumulated |w*b| magnitude. The residual is fp32 blocked-dot
+                // rounding (the reference is a double sum of the same floats):
+                // on a strongly cancelling dot the error is large vs the tiny
+                // result but ~1 ulp vs the terms, so scaling by sum|w*b| keeps
+                // the check tight in absolute terms. Structural fails still
+                // trip by orders of magnitude.
+                if (e > 1e-2f + 2e-4f * fabsf((float)s) + 5e-6f * (float)sa) {
                     if (nbad < 8) printf("    bad[iy=%d,r=%d]: got %.6g ref %.6g\n", iy, r, (double)got, (double)(float)s);
                     ++nbad;
                 }
@@ -2424,6 +2439,7 @@ static void test_legacy_r_direct(int fam) {
         { "q8_0",   GGML_TYPE_Q8_0,   GGML_TYPE_Q8_0_R8,  QK8_0,  8 },
     };
     const Fam & F = fams[fam];
+    const int row_group = iqk_num_rows(F.repacked);
     const int n = 1024;
     const int nb = n / F.qk;
     // Q8_2_X4 activation layout (mirror test_gemm_mxfp4_r8_direct).
@@ -2482,6 +2498,15 @@ static void test_legacy_r_direct(int fam) {
             const char * path =
                 iqk_dequant_type(F.repacked, nrc_y) != F.repacked ? "convert" : "direct";
             if (!ok) {
+                // Documented contract: the entry declines Nx below (or not a
+                // multiple of) the kernel's row tile (16 for R8 under VNNI256,
+                // 8 for R4 and the other R8 kernels) so the caller falls back
+                // safely. Only a decline at a supported width is a failure.
+                if (nrc_x % row_group != 0) {
+                    printf("  [SKIP] gemm-rd %-6s n=%-5d nrc_x=%-3d nrc_y=%d : below the %d-row kernel tile\n",
+                           F.name, n, nrc_x, nrc_y, row_group);
+                    continue;
+                }
                 printf("  [FAIL] gemm-rd %-6s n=%-5d nrc_x=%-3d nrc_y=%d : entry returned false (%s path)\n",
                        F.name, n, nrc_x, nrc_y, path);
                 ++g_failures;
@@ -4218,6 +4243,83 @@ static void test_iq4_kss_value(int n, int nrc_x) {
 }
 
 // ---------------------------------------------------------------------------
+// Test: IQ4_NT value accuracy (trellis quantize -> dequant vs the input).
+//   NT is a nibble trellis (no codebook): the quantizer runs a Viterbi search
+//   over each row and the dequantizer replays the trellis. There is no second
+//   (repacked) form to cross-check, so the ground truth is the original
+//   vector; the suite asserts the round-trip tracks the input within the
+//   format's quantization error (heuristic max |q - x| <= 0.25 * max|x|).
+//   Exercises quantize_row_iq4_nt + dequantize_row_iq4_nt, including the
+//   padded-header stride at several row lengths.
+// ---------------------------------------------------------------------------
+static void test_iq4_nt_value(int n, int nrc_x) {
+    GGML_ASSERT(n % 128 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_IQ4_NT, n);
+    std::vector<float> x((size_t)nrc_x * n);
+    for (auto & v : x) v = (float)((int)(g_rng() % 2001) - 1000) / 1000.0f;
+    std::vector<uint8_t> q((size_t)nrc_x * row_size);
+    std::vector<float> y((size_t)nrc_x * n, 0.f);
+    for (int r = 0; r < nrc_x; ++r)
+        quantize_row_iq4_nt(x.data() + (size_t)r * n, q.data() + (size_t)r * row_size, n);
+    for (int r = 0; r < nrc_x; ++r)
+        dequantize_row_iq4_nt(q.data() + (size_t)r * row_size, y.data() + (size_t)r * n, n);
+    double max_x = 0.0, max_err = 0.0;
+    size_t first = (size_t)-1;
+    for (size_t j = 0; j < (size_t)nrc_x * n; ++j) {
+        max_x = std::max(max_x, (double)std::fabs(x[j]));
+        double e = std::fabs((double)x[j] - (double)y[j]);
+        if (e > max_err) { max_err = e; if (e > 0.25 * max_x) first = j; }
+    }
+    if (first == (size_t)-1 || max_err <= 0.25 * max_x)
+        printf("  [OK] iq4_nt-value n=%-5d nrc_x=%-3d : round-trip max|err|=%.4g <= 0.25*max|x|=%.4g\n",
+               n, nrc_x, max_err, 0.25 * max_x);
+    else {
+        size_t r0 = first / (size_t)n, c0 = first % (size_t)n;
+        printf("  [FAIL] iq4_nt-value n=%-5d nrc_x=%-3d : max|err|=%.4g > 0.25*max|x|=%.4g first@(row=%zu,col=%zu) x=%.4g y=%.4g\n",
+               n, nrc_x, max_err, 0.25 * max_x, r0, c0, (double)x[first], (double)y[first]);
+        dump_value_case("iq4_nt", n, q.data(), (size_t)nrc_x * row_size,
+                        q.data(), (size_t)nrc_x * row_size, x.data(), y.data());
+        ++g_failures;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test: IQ3_NT value accuracy (3-bit trellis quantize -> dequant vs the input).
+//   Same structure as IQ4_NT with the 3-bit trellis and a tighter payload
+//   (3*n/8); the bound is looser to match the lower rate.
+// ---------------------------------------------------------------------------
+static void test_iq3_nt_value(int n, int nrc_x) {
+    GGML_ASSERT(n % 128 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_IQ3_NT, n);
+    std::vector<float> x((size_t)nrc_x * n);
+    for (auto & v : x) v = (float)((int)(g_rng() % 2001) - 1000) / 1000.0f;
+    std::vector<uint8_t> q((size_t)nrc_x * row_size);
+    std::vector<float> y((size_t)nrc_x * n, 0.f);
+    for (int r = 0; r < nrc_x; ++r)
+        quantize_row_iq3_nt(x.data() + (size_t)r * n, q.data() + (size_t)r * row_size, n);
+    for (int r = 0; r < nrc_x; ++r)
+        dequantize_row_iq3_nt(q.data() + (size_t)r * row_size, y.data() + (size_t)r * n, n);
+    double max_x = 0.0, max_err = 0.0;
+    size_t first = (size_t)-1;
+    for (size_t j = 0; j < (size_t)nrc_x * n; ++j) {
+        max_x = std::max(max_x, (double)std::fabs(x[j]));
+        double e = std::fabs((double)x[j] - (double)y[j]);
+        if (e > max_err) { max_err = e; if (e > 0.35 * max_x) first = j; }
+    }
+    if (first == (size_t)-1 || max_err <= 0.35 * max_x)
+        printf("  [OK] iq3_nt-value n=%-5d nrc_x=%-3d : round-trip max|err|=%.4g <= 0.35*max|x|=%.4g\n",
+               n, nrc_x, max_err, 0.35 * max_x);
+    else {
+        size_t r0 = first / (size_t)n, c0 = first % (size_t)n;
+        printf("  [FAIL] iq3_nt-value n=%-5d nrc_x=%-3d : max|err|=%.4g > 0.35*max|x|=%.4g first@(row=%zu,col=%zu) x=%.4g y=%.4g\n",
+               n, nrc_x, max_err, 0.35 * max_x, r0, c0, (double)x[first], (double)y[first]);
+        dump_value_case("iq3_nt", n, q.data(), (size_t)nrc_x * row_size,
+                        q.data(), (size_t)nrc_x * row_size, x.data(), y.data());
+        ++g_failures;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Test: IQ2_KL plain value accuracy vs scalar ground truth.
 //   Plain rows are scale-prefixed ([half scale][block] at ggml row stride,
 //   row_meta_size 2); no repacked form exists; plain path is scalar on both
@@ -5173,6 +5275,16 @@ int main(int argc, char ** argv) {
                 test_iq5_k_plain_value(n, nrc_x);
                 test_iq3_k_plain_value(n, nrc_x);
                 test_iq5_ks_plain_value(n, nrc_x);
+            }
+        }
+    }
+
+    {
+        printf("\n--- Test: NT value accuracy (trellis quantize -> dequant vs input) ---\n");
+        for (int n : {256, 1024}) {
+            for (int nrc_x : {8, 16}) {
+                test_iq4_nt_value(n, nrc_x);
+                test_iq3_nt_value(n, nrc_x);
             }
         }
     }

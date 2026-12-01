@@ -61,6 +61,10 @@ IQK_API void iqk_vec_dot_f8_e4m3_b128(int n, float * s, size_t bs, const void * 
         const void * y, size_t by, int nrc);
 
 
+// Row granularity (4/8/16) of the repacked kernels: iqk_mul_mat declines Nx
+// that is not a multiple of it. Exposed for tests and shape validation.
+IQK_API int iqk_num_rows(int type);
+
 struct ggml_tensor;
 
 IQK_API size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nthread);

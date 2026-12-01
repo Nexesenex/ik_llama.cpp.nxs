@@ -776,6 +776,18 @@ extern "C" IQK_API int iqk_dequant_type(int type, int Ny) {
     return deq;
 }
 
+extern "C" IQK_API bool iqk_has_kernels(int typeA, int typeB, int ne00) {
+    MulMat mm;
+    return MulMat::prepare(typeA, typeB, ne00, mm, 1);
+}
+
+// Row granularity of the repacked kernels (4/8/16). iqk_mul_mat declines Nx
+// that is not a multiple of it, so tests can tell "not applicable" from a
+// real failure without duplicating the per-ISA table.
+extern "C" IQK_API int iqk_num_rows(int type) {
+    return MulMat::num_rows(ggml_type(type));
+}
+
 template <typename Work>
 static void split_units_and_columns(int nunit, int nrow, int Ny, int max_units, bool split_y, int ith, int nth, const Work& work) {
     constexpr int k_y_blk = 8;

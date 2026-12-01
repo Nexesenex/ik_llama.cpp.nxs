@@ -14,7 +14,7 @@ add_executable(unit_test
     # Dispatch + fused-MoE entry points (iqk_dequant_type, iqk_convert_repack,
     # iqk_mul_mat_moe, iqk_moe_fused_up_gate) live in iqk_mul_mat.cpp, which
     # needs the remaining kernel tables linked: iquants, iqk_quants, 1bit,
-    # ktquants (floats are header-only). Verified link-clean: these TUs only
+    # ktquants, nt (floats are header-only). Verified link-clean: these TUs only
     # need the ggml shims already in stubs.cpp (row_size, abort, fudge) plus
     # ggml_type_name / ggml_internal_get_type_traits added there.
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_mul_mat.cpp
@@ -23,6 +23,7 @@ add_executable(unit_test
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_iqk_quants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_1bit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_ktquants.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_nt.cpp
 )
 
 target_include_directories(unit_test PRIVATE
@@ -97,6 +98,7 @@ set(DUMP_GEMM_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_iqk_quants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_1bit.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_ktquants.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_nt.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_legacy_quants.cpp
 )
 

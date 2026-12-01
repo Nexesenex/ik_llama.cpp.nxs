@@ -260,6 +260,12 @@ struct QTraitsInit {
         stub_traits[GGML_TYPE_IQ2_KT]        = { sizeof(block_iq2_kt), QK_K,    4, "iq2_kt" };
         stub_traits[GGML_TYPE_IQ3_KT]        = { sizeof(block_iq3_kt), QK_K,    4, "iq3_kt" };
         stub_traits[GGML_TYPE_IQ4_KT]        = { sizeof(block_iq4_kt), QK_K,    4, "iq4_kt" };
+        // IQ4_NT/IQ3_NT have no named block struct in ggml-common.h: the
+        // per-block sizes are the scalar type_size values from ggml.c
+        // (128/2 + 1 and 3*128/8 + 1), with the NT row header accounted for
+        // by the dedicated ggml_row_size() branch below.
+        stub_traits[GGML_TYPE_IQ4_NT]        = { 128/2 + 1,          128,    4, "iq4_nt" };
+        stub_traits[GGML_TYPE_IQ3_NT]        = { 3*128/8 + 1,        128,    4, "iq3_nt" };
         stub_traits[GGML_TYPE_IQ3_K]         = { sizeof(block_iq3_k), QK_K,     0, "iq3_k" };
         stub_traits[GGML_TYPE_IQ3_KS]        = { sizeof(block_iq3_ks), QK_K,    2, "iq3_ks" };
         stub_traits[GGML_TYPE_IQ2_KL]        = { sizeof(block_iq2_kl), QK_K,    2, "iq2_kl" };
@@ -309,6 +315,16 @@ size_t ggml_row_size(enum ggml_type t, int64_t ne) {
     if (t == GGML_TYPE_IQ3_KS_R16) {
         assert(ne % 32 == 0);
         return GGML_PAD(64 + (ne/32)*sizeof(block_iq3_ks_r16), 16)/16;
+    }
+    // NT row layout (mirrors ggml.c): padded header (4B scale + 1 scale byte
+    // per 128 weights + 2B pad) followed by the packed nibble payload.
+    if (t == GGML_TYPE_IQ4_NT) {
+        assert(ne % 128 == 0);
+        return GGML_PAD(4 + ne/128 + 2, 4) + ne/2;
+    }
+    if (t == GGML_TYPE_IQ3_NT) {
+        assert(ne % 128 == 0);
+        return GGML_PAD(4 + ne/128 + 2, 4) + 3*ne/8;
     }
     if (is_kt_tail(t)) {
         assert(ne % 32 == 0);
@@ -415,6 +431,8 @@ struct FudgeTableInit {
         fudge_factors[GGML_TYPE_IQ2_KT]     = 1.0f;
         fudge_factors[GGML_TYPE_IQ3_KT]     = 1.0f;
         fudge_factors[GGML_TYPE_IQ4_KT]     = 1.0f;
+        fudge_factors[GGML_TYPE_IQ4_NT]     = 1.0f;
+        fudge_factors[GGML_TYPE_IQ3_NT]     = 1.0f;
         fudge_factors[GGML_TYPE_Q1_0_G128]  = 1.0f;
         fudge_factors[GGML_TYPE_IQ3_K]      = 1.01f;
         fudge_factors[GGML_TYPE_IQ3_KS]     = 1.0f;
