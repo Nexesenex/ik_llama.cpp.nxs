@@ -86,6 +86,14 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (!llama_supports_ctx_shift(ctx)) {
+        fprintf(stderr, "%s: error: this example requires context shift, which is not supported by the current model/KV cache configuration\n", __func__);
+        llama_free(ctx);
+        llama_free_model(model);
+        llama_backend_free();
+        return 1;
+    }
+
     // tokenize the prompt
     std::vector<llama_token> tokens_list;
     tokens_list = ::common_tokenize(ctx, params.prompt, true);

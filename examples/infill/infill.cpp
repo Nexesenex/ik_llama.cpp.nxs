@@ -378,6 +378,10 @@ int main(int argc, char ** argv) {
             // - take the n_keep first tokens from the original prompt (via n_past)
             // - take half of the last (n_ctx - n_keep) tokens and recompute the logits in batches
             if (n_past + (int) embd.size() > n_ctx) {
+                if (!params.ctx_shift || !llama_supports_ctx_shift(ctx)) {
+                    LOG_TEE("\n\n%s: context full and context shifting is disabled, stopping\n", __func__);
+                    break;
+                }
                 if (params.n_predict == -2) {
                     LOG_TEE("\n\n%s: context full and n_predict == -%d => stopping\n", __func__, params.n_predict);
                     break;

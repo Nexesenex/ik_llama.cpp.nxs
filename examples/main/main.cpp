@@ -624,8 +624,19 @@ int main(int argc, char ** argv) {
     // number of grouped KV tokens so far (used only if params.grp_attn_n > 1)
     int ga_i = 0;
 
-    const int ga_n = params.grp_attn_n;
+    int ga_n = params.grp_attn_n;
     const int ga_w = params.grp_attn_w;
+
+    // context shift rewrites KV positions (seq_add/seq_div + K-shift). Caches that cannot be
+    // re-positioned (SWA ring/compacted, MLA, position-strict archs) must not enter these paths.
+    if (!llama_supports_ctx_shift(ctx)) {
+        if (params.ctx_shift || ga_n != 1) {
+            LOG_TEE("%s: context shift is not supported by this model/KV cache configuration; disabling context shift%s\n",
+                    __func__, ga_n != 1 ? " and self-extend" : "");
+        }
+        params.ctx_shift = false;
+        ga_n = 1;
+    }
 
     if (ga_n != 1) {
         GGML_ASSERT(ga_n > 0                    && "grp_attn_n must be positive");                     // NOLINT

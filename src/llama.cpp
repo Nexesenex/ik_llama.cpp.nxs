@@ -3583,6 +3583,8 @@ static void llama_kv_cache_seq_add(
     // a compacted layer holds window rows rather than one row per context cell, so the cells this
     // would re-position do not describe it
     GGML_ASSERT(!cache.any_compacted() && "K-shift/context shift is not supported for a compacted KV cache (--swa-compress)");
+    // ring rows are pinned to pos % ring_w; shifting the cell positions would desynchronise them
+    GGML_ASSERT(!cache.swa_ring && "K-shift/context shift is not supported for the SWA ring KV cache");
 
     uint32_t new_head = cache.size;
 
@@ -3639,6 +3641,7 @@ static void llama_kv_cache_seq_div(
     GGML_ASSERT(!cache.s_l_position_strict && "self-extend/position division is not supported for this model's position-indexed KV cache");
     GGML_ASSERT(!cache.rma && "self-extend/position division is not supported for the EdgeRock RMA state");
     GGML_ASSERT(!cache.any_compacted() && "self-extend/position division is not supported for a compacted KV cache (--swa-compress)");
+    GGML_ASSERT(!cache.swa_ring && "self-extend/position division is not supported for the SWA ring KV cache");
 
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
@@ -10934,6 +10937,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     no_shift = no_shift || lctx.kv_self.conv_state_position_strict || lctx.kv_self.s_l_position_strict;
     // RMA anchor state records token positions and cannot be re-positioned by a K-shift
     no_shift = no_shift || lctx.kv_self.rma;
+    // ring rows are addressed by pos % ring_w, so re-positioning cells cannot move them
+    no_shift = no_shift || lctx.kv_self.swa_ring;
     return !no_shift;
 }
 
@@ -14803,11 +14808,17 @@ void llama_kv_cache_seq_add(struct llama_context * ctx, llama_seq_id seq_id, lla
     if (delta == 0) {
         return;
     }
+    if (llama_kv_cache_refuse_if_ring(ctx, __func__)) {
+        return;
+    }
     llama_kv_cache_seq_add(ctx->kv_self, seq_id, p0, p1, delta);
 }
 
 void llama_kv_cache_seq_div(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
     if (d == 1) {
+        return;
+    }
+    if (llama_kv_cache_refuse_if_ring(ctx, __func__)) {
         return;
     }
     llama_kv_cache_seq_div(ctx->kv_self, seq_id, p0, p1, d);

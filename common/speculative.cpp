@@ -526,9 +526,12 @@ struct common_speculative_state_draft : public common_speculative_state {
         result.clear();
         result.reserve(params.n_max);
 
-        if (reuse_n == 0) {
+        // the SWA ring addresses rows by pos % ring_w, so the prefix shift below would desynchronise
+        // them; drop the reusable prefix instead of re-positioning it
+        if (reuse_n == 0 || (reuse_i > 0 && llama_kv_self_is_swa_ring(ctx_dft))) {
             llama_kv_cache_clear(ctx_dft);
             prompt_dft.clear();
+            reuse_n = 0;
         } else {
             // this happens when a previous draft has been discarded (for example, due to being too small), but the
             // target model agreed with it. in this case, we simply pass back the previous results to save compute
