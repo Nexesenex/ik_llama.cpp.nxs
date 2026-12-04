@@ -282,6 +282,12 @@ if (GGML_CUDA)
     # DeepSeek-V4 router fusion (-cuda dsv4-router=1) vs CPU and vs the unfused CUDA path
     add_executable(test-cuda-router-fusion test-cuda-router-fusion.cpp)
     target_link_libraries(test-cuda-router-fusion PRIVATE ggml)
+
+    # CUDA fusions vs CPU; bitwise check against the unfused kernels via env switches + cmp (see the files)
+    add_executable(test-cuda-rms-norm-fusion test-cuda-rms-norm-fusion.cpp)
+    target_link_libraries(test-cuda-rms-norm-fusion PRIVATE ggml)
+    add_executable(test-cuda-moe-merge test-cuda-moe-merge.cpp)
+    target_link_libraries(test-cuda-moe-merge PRIVATE ggml)
 endif()
 
 # DeepSeek-V4 HC pre-mix chain (-cuda dsv4-hc, on by default): CUDA vs CPU, fused epilogue bitwise vs the two-kernel path (needs a GPU)
