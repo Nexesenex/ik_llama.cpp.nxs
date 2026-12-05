@@ -3861,6 +3861,8 @@ static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tens
 static bool ggml_cuda_can_batch_mmvq_id(const ggml_tensor * dst, int device) {
     if (dst->ne[2] < 2 || dst->ne[2] > MMVQ_MAX_BATCH_SIZE) return false;
     const auto * w = dst->src[0];
+    // The NT launchers ignore n_tokens/ids_nb1 and always run a single token (grid.z == 1).
+    if (w->type == GGML_TYPE_IQ4_NT || w->type == GGML_TYPE_IQ3_NT) return false;
     if (!ggml_cuda_mmvq_type_supported(w->type)) return false;
     const bool fused = dst->op == GGML_OP_MOE_FUSED_UP_GATE;
     if (fused && (dst->src[4] || dst->src[5] || !ggml_cuda_mmvq_unary_supported((ggml_unary_op)dst->op_params[0]))) return false;
