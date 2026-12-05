@@ -784,6 +784,7 @@ void quantize_row_q8_K16(const float * x, void * vy, int64_t nk) {
 void iqk_quantize_q4_0(const float * x, void * vy, int64_t k) {
     const int nb = k / QK4_0;
     auto y = (block_q4_0 *)vy;
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
 #ifdef __AVX2__
     static_assert(QK4_0 == 32);
     __m256 vx[4], rx[4];
@@ -831,7 +832,7 @@ void iqk_quantize_q4_0(const float * x, void * vy, int64_t k) {
             auto sumqx = hsum_float_8(vsumqx);
             d = sumqx/sumq2;
         }
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        y[ib].d = GGML_FP32_TO_FP16(fudge*d);
         auto i0 = _mm256_packs_epi32(ix[0], ix[1]);
         auto i2 = _mm256_packs_epi32(ix[2], ix[3]);
         i0 = _mm256_packs_epi16(i0, i2);
@@ -863,7 +864,7 @@ void iqk_quantize_q4_0(const float * x, void * vy, int64_t k) {
             y[ib].qs[j] = (i0 + 8) | ((i1 + 8) << 4);
         }
         if (sumq2 > 0) d = sumqx/sumq2;
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        y[ib].d = GGML_FP32_TO_FP16(fudge*d);
         x += QK4_0;
     }
 #endif

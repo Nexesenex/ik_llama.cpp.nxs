@@ -787,6 +787,8 @@ void quantize_row_q4_1_ref(const float * restrict x, block_q4_1 * restrict y, in
 
     const int nb = k / qk;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_1);
+
     for (int i = 0; i < nb; i++) {
         float min = FLT_MAX;
         float max = -FLT_MAX;
@@ -823,7 +825,7 @@ void quantize_row_q4_1_ref(const float * restrict x, block_q4_1 * restrict y, in
             y[i].qs[j] |= xi1 << 4;
         }
 
-        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(sumqx/sumq2) : GGML_FP32_TO_FP16(d);
+        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(fudge*sumqx/sumq2) : GGML_FP32_TO_FP16(fudge*d);
     }
 }
 
@@ -896,6 +898,8 @@ void quantize_row_q5_1_ref(const float * restrict x, block_q5_1 * restrict y, in
 
     const int nb = k / qk;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_1);
+
     for (int i = 0; i < nb; i++) {
         float min = FLT_MAX;
         float max = -FLT_MAX;
@@ -937,7 +941,7 @@ void quantize_row_q5_1_ref(const float * restrict x, block_q5_1 * restrict y, in
             qh |= ((xi1 & 0x10u) >> 4) << (j + qk/2);
         }
 
-        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(sumqx/sumq2) : GGML_FP32_TO_FP16(d);
+        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(fudge*sumqx/sumq2) : GGML_FP32_TO_FP16(fudge*d);
         memcpy(&y[i].qh, &qh, sizeof(y[i].qh));
     }
 }
@@ -952,6 +956,8 @@ void quantize_row_q6_0_ref(const float * restrict x, block_q6_0 * restrict y, in
     assert(k % qk == 0);
 
     const int nb = k / qk;
+
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0);
 
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
@@ -991,7 +997,7 @@ void quantize_row_q6_0_ref(const float * restrict x, block_q6_0 * restrict y, in
             sumqx += w0*x[i*qk + j]*q0 + w1*x[i*qk + qk/2 + j]*q1;
             sumq2 += w0*q0*q0 + w1*q1*q1;
         }
-        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(sumqx/sumq2) : GGML_FP32_TO_FP16(d);
+        y[i].d = sumq2 > 0 ? GGML_FP32_TO_FP16(fudge*sumqx/sumq2) : GGML_FP32_TO_FP16(fudge*d);
     }
 }
 
@@ -1041,6 +1047,8 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
 
     block_q8_0 * restrict y = vy;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q8_0);
+
 #if defined(__ARM_NEON)
     for (int i = 0; i < nb; i++) {
         float32x4_t srcv [8];
@@ -1059,7 +1067,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         for (int j = 0; j < 8; j++) {
             const float32x4_t v  = vmulq_n_f32(srcv[j], id);
@@ -1092,7 +1100,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         for (int j = 0; j < 8; j++) {
             const v128_t v  = wasm_f32x4_mul(srcv[j], wasm_f32x4_splat(id));
@@ -1127,7 +1135,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
 
         // Quantize these floats
         const float d = maxScalar / 127.f;
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
         const float id = ( maxScalar != 0.0f ) ? 127.f / maxScalar : 0.0f;
         const __m256 mul = _mm256_set1_ps( id );
 
@@ -1204,7 +1212,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
         const float d = amax / ((1 << 7) - 1);
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         vfloat32m4_t x0 = __riscv_vfmul_vf_f32m4(v_x, id, vl);
 
@@ -1239,7 +1247,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
         const float id = d ? 1.0f/d : 0.0f;
         const vector float vid = vec_splats(id);
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         for (int j = 0; j < 8; j++) {
             const vector float v  = vec_round(vec_mul(srcv[j], vid));
@@ -1274,7 +1282,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
 
         // Quantize these floats
         const float d = max_scalar / 127.f;
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
         const float id = ( max_scalar != 0.0f ) ? 127.f / max_scalar : 0.0f;
         const __m256 mul = (__m256)__lasx_xvreplfr2vr_s( id );
 
@@ -1314,6 +1322,7 @@ void quantize_row_q8_0(const float * restrict x, void * restrict vy, int64_t k) 
     }
 #else
     GGML_UNUSED(nb);
+    GGML_UNUSED(fudge);
     // scalar
     quantize_row_q8_0_ref(x, y, k);
 #endif
@@ -3628,6 +3637,8 @@ static void quantize_row_q4_0_symmetric(const float * restrict x, block_q4_0 * r
 
     const int nb = k / qk;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
+
     for (int i = 0; i < nb; i++) {
         float amax = 0.0f; // absolute max
         for (int j = 0; j < qk; j++) {
@@ -3638,7 +3649,7 @@ static void quantize_row_q4_0_symmetric(const float * restrict x, block_q4_0 * r
         const float d  = amax / 7;
         const float id = d ? 1.0f/d : 0.0f;
 
-        y[i].d = GGML_FP32_TO_FP16(d);
+        y[i].d = GGML_FP32_TO_FP16(fudge*d);
 
         for (int j = 0; j < qk/2; ++j) {
             const float x0 = x[i*qk + 0    + j]*id;
@@ -3692,6 +3703,8 @@ static void quantize_row_q4_1_impl(const float * restrict x, block_q4_1 * restri
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
     float sigma2 = sum_x2/n_per_row;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_1);
+
     const int64_t nb = n_per_row/QK4_1;
     for (int ib = 0; ib < nb; ++ib) {
         const float * xb = x + QK4_1 * ib;
@@ -3699,7 +3712,7 @@ static void quantize_row_q4_1_impl(const float * restrict x, block_q4_1 * restri
         for (int j = 0; j < QK4_1; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
         float min;
         float d = make_qkx3_quants(QK4_1, 15, xb, weight, L, &min, Laux, -0.9f, 0.05f, 36, false);
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        y[ib].d = GGML_FP32_TO_FP16(fudge*d);
         y[ib].m = GGML_FP32_TO_FP16(-min);
         for (int j = 0; j < 16; ++j) {
             y[ib].qs[j] = L[j] | (L[j+16] << 4);
@@ -3808,6 +3821,8 @@ static void quantize_row_q5_1_impl(const float * restrict x, block_q5_1 * restri
     for (int j = 0; j < n_per_row; ++j) sum_x2 += x[j]*x[j];
     float sigma2 = sum_x2/n_per_row;
 
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_1);
+
     const int64_t nb = n_per_row/QK5_1;
     for (int ib = 0; ib < nb; ++ib) {
         const float * xb = x + QK5_1 * ib;
@@ -3815,7 +3830,7 @@ static void quantize_row_q5_1_impl(const float * restrict x, block_q5_1 * restri
         for (int j = 0; j < QK5_1; ++j) weight[j] = qw[j] * sqrtf(sigma2 + xb[j]*xb[j]);
         float min;
         float d = make_qkx3_quants(QK5_1, 31, xb, weight, L, &min, Laux, -0.9f, 0.05f, 36, false);
-        y[ib].d = GGML_FP32_TO_FP16(d);
+        y[ib].d = GGML_FP32_TO_FP16(fudge*d);
         y[ib].m = GGML_FP32_TO_FP16(-min);
 
         uint32_t qh = 0;
