@@ -3784,8 +3784,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     if (ggml_cuda_can_batch_mmvq_id(dst, ctx.device)) {
-        ggml_cuda_batch_mmvq_id(ctx, dst);
-        return false;
+        const bool add = ctx.fusion && next && next->op == GGML_OP_ADD_ID && next->src[0] == dst &&
+                         next->src[2] == ids && next->data == dst->data &&
+                         next->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(next->src[1]) &&
+                         next->src[1]->ne[1] >= src0->ne[2];
+        ggml_cuda_batch_mmvq_id(ctx, dst, add ? next->src[1] : nullptr);
+        return add;
     }
 
     CUDA_CHECK_OOM(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
@@ -4270,7 +4274,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                 CUDA_CHECK_OOM(cudaGetLastError());
             }
 
-            if (!fuse_next) return i;
+            if (!fuse_next || ggml_cuda_can_batch_mmvq_id(next, device_id)) return i;
 
             const int64_t dst_padded_col_size = GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING);
             GGML_ASSERT(dst->ne[0] % QK8_1 == 0);

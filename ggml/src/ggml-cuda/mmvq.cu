@@ -342,7 +342,7 @@ bool ggml_cuda_op_mul_mat_vec_nt_dual_id(const ggml_tensor * src0_u, const ggml_
     return true;
 }
 
-void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * bias) {
     const bool fused = dst->op == GGML_OP_MOE_FUSED_UP_GATE;
     const auto * w = dst->src[0];
     const auto * gate = fused && dst->src[1] ? dst->src[1] : w;
@@ -357,9 +357,9 @@ void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     const char * up = (const char *)w->data;
     if (fused && !dst->src[1]) up += dst->ne[0]*w->nb[1];
     const auto * params = (const float *)dst->op_params;
-    mmvq_args args{up, fused ? gate->data : nullptr, nullptr, nullptr, q.get(), (float *)dst->data, (const char *)ids->data,
+    mmvq_args args{up, fused ? gate->data : nullptr, bias ? bias->data : nullptr, nullptr, q.get(), (float *)dst->data, (const char *)ids->data,
         int(x->ne[0]), int(dst->ne[0]), padded, 1, int(dst->ne[0]), int(ids->ne[0]),
-        w->nb[2], x->ne[1] == 1 ? 0 : qrow, dst->nb[1], ids->nb[0], 0,
+        w->nb[2], x->ne[1] == 1 ? 0 : qrow, dst->nb[1], ids->nb[0], bias ? bias->nb[1] : 0,
         fused ? (ggml_unary_op)dst->op_params[0] : GGML_UNARY_OP_COUNT, params[1] > 1e-6f ? params[1] : INFINITY, params[2], params[3],
         w->nb[1], gate->nb[1], gate->nb[2], int(dst->ne[2]),
         x->ne[1] > 1 && x->ne[1] < ids->ne[0] ? int(x->ne[1]) : 0,

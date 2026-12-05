@@ -172,7 +172,7 @@ static __device__ void k_mul_mat_vec_q(
     }
 }
 
-template <ggml_type type, int ncols_y, int nwarps>
+template <ggml_type type, int ncols_y, int nwarps, bool packed>
 static __device__ void k_fused_mul_mat_vec_q(
     const void * __restrict__ vup, const void * __restrict__ vgate,
     const float * __restrict__ bias_u, const float * __restrict__ bias_g,
@@ -226,8 +226,14 @@ static __device__ void k_fused_mul_mat_vec_q(
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp_u[j][i] += vec_dot_q_cuda((const char *)vup + min(row0 + i, nrows_x - 1)*row_size, &y[j*blocks_per_col_y + kby], kbx, kqs);
-                tmp_g[j][i] += vec_dot_q_cuda((const char *)vgate + min(row0 + i, nrows_x - 1)*gate_row_size, &y[j*blocks_per_col_y + kby], kbx, kqs);
+                if constexpr (packed) {
+                    const int block = min(row0 + i, nrows_x - 1)*blocks_per_row_x + kbx;
+                    tmp_u[j][i] += vec_dot_q_cuda(vup, &y[j*blocks_per_col_y + kby], block, kqs);
+                    tmp_g[j][i] += vec_dot_q_cuda(vgate, &y[j*blocks_per_col_y + kby], block, kqs);
+                } else {
+                    tmp_u[j][i] += vec_dot_q_cuda((const char *)vup + min(row0 + i, nrows_x - 1)*row_size, &y[j*blocks_per_col_y + kby], kbx, kqs);
+                    tmp_g[j][i] += vec_dot_q_cuda((const char *)vgate + min(row0 + i, nrows_x - 1)*gate_row_size, &y[j*blocks_per_col_y + kby], kbx, kqs);
+                }
             }
         }
     }
@@ -348,7 +354,7 @@ static __global__ void mul_mat_vec_q(const mmvq_args args) {
         args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.row_size_u);
 }
 
-template <ggml_type type, int ncols_y, int nwarps>
+template <ggml_type type, int ncols_y, int nwarps, bool packed = false>
 #if !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
 // tell the compiler to use as many registers as it wants, see nwarps definition below
 __launch_bounds__(nwarps*WARP_SIZE, 1)
@@ -363,7 +369,7 @@ static __global__ void fused_mul_mat_vec_q(const mmvq_args args) {
     const char * gate = (const char *)args.vx_g + expert*args.gate_nb2;
     const float * bias_u = (const float *)(args.bias_u ? (const char *)args.bias_u + expert*args.bias_nb1 : nullptr);
     const float * bias_g = (const float *)(args.bias_g ? (const char *)args.bias_g + expert*args.bias_nb1 : nullptr);
-    k_fused_mul_mat_vec_q<type, ncols_y, nwarps>(up, gate, bias_u, bias_g, args.input(), args.output(),
+    k_fused_mul_mat_vec_q<type, ncols_y, nwarps, packed>(up, gate, bias_u, bias_g, args.input(), args.output(),
         args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.row_size_u, args.row_size_g,
         args.unary_op, args.limit, args.beta, args.beta_linear);
 }
@@ -448,6 +454,15 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
     if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
     switch (args.ncols_y) {
         case 1:
+            if constexpr (type == GGML_TYPE_MXFP4 && nwarps == 1) {
+                const int blocks_per_row = args.ncols_x / QK_MXFP4;
+                const size_t row_size = blocks_per_row * sizeof(block_mxfp4);
+                if (args.row_size_u == row_size && args.row_size_g == row_size &&
+                    int64_t(blocks_per_row)*args.nrows_x <= INT_MAX) {
+                    fused_mul_mat_vec_q<type, 1, nwarps, true><<<block_nums, block_dims, 0, stream>>>(args);
+                    break;
+                }
+            }
             fused_mul_mat_vec_q<type, 1, nwarps><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 2:
