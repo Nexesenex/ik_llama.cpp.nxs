@@ -3,4 +3,3 @@
 #include "../fattn-vec-f32.cuh"
 
 DECL_FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_IQ4_NL);
-
