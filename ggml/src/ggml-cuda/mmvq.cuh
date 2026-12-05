@@ -85,6 +85,11 @@ void ggml_cuda_op_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
 
+static inline bool ggml_cuda_mmvq_unary_supported(ggml_unary_op op) {
+    return op == GGML_UNARY_OP_SILU || op == GGML_UNARY_OP_RELU || op == GGML_UNARY_OP_GELU ||
+           op == GGML_UNARY_OP_SWIGLU_OAI || op == GGML_UNARY_OP_SITU_GLU;
+}
+
 bool ggml_cuda_mmvq_type_supported(ggml_type src0_type);
 
 void ggml_cuda_op_mul_mat_vec_q_3D(ggml_backend_cuda_context & ctx,
@@ -111,3 +116,5 @@ bool ggml_cuda_op_mul_mat_vec_nt_dual_id(const ggml_tensor * src0_u, const ggml_
 
 bool ggml_cuda_op_mul_mat_vec_nt_dual(const ggml_tensor * src0_u, const ggml_tensor * src0_g, const ggml_tensor * src1,
         const char * src1_ddq, float * dst_u, float * dst_g, int64_t src1_padded_row_size, cudaStream_t stream);
+
+void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

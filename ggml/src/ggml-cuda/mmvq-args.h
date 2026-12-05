@@ -25,6 +25,27 @@ struct mmvq_args {
     float          limit;
     float          beta;
     float          beta_linear;
+    size_t row_size_u;
+    size_t row_size_g;
+    size_t gate_nb2;
+    int n_tokens = 1;
+    int broadcast = 0;
+    size_t ids_nb1 = 0;
+    size_t input_nb_token = 0;
+    size_t dst_nb_token = 0;
     float        * dst_g = nullptr;
+
+    __device__ int expert() const {
+        return ids_data ? *(const int *)(ids_data + blockIdx.y*ids_nb0 + blockIdx.z*ids_nb1) : int(blockIdx.y);
+    }
+
+    __device__ const char * input() const {
+        const int slot = broadcast ? blockIdx.y % broadcast : blockIdx.y;
+        return (const char *)vy + slot*nb12 + blockIdx.z*input_nb_token;
+    }
+
+    __device__ float * output() const {
+        return (float *)((char *)dst + blockIdx.y*nb2 + blockIdx.z*dst_nb_token);
+    }
 };
 

@@ -7,6 +7,46 @@
 
 #include "mmvq-templates.cuh"
 
+#include "quantize.cuh"
+
+static mmvq_launcher get_mmvq_launcher(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q2_0: return mul_mat_vec_q2_0_q8_1_cuda;
+        case GGML_TYPE_Q4_0: return mul_mat_vec_q4_0_q8_1_cuda;
+        case GGML_TYPE_Q4_1: return mul_mat_vec_q4_1_q8_1_cuda;
+        case GGML_TYPE_Q5_0: return mul_mat_vec_q5_0_q8_1_cuda;
+        case GGML_TYPE_Q5_1: return mul_mat_vec_q5_1_q8_1_cuda;
+        case GGML_TYPE_Q6_0: return mul_mat_vec_q6_0_q8_1_cuda;
+        case GGML_TYPE_Q8_0: return mul_mat_vec_q8_0_q8_1_cuda;
+        case GGML_TYPE_Q2_K: return mul_mat_vec_q2_K_q8_1_cuda;
+        case GGML_TYPE_Q3_K: return mul_mat_vec_q3_K_q8_1_cuda;
+        case GGML_TYPE_Q4_K: return mul_mat_vec_q4_K_q8_1_cuda;
+        case GGML_TYPE_Q5_K: return mul_mat_vec_q5_K_q8_1_cuda;
+        case GGML_TYPE_Q6_K: return mul_mat_vec_q6_K_q8_1_cuda;
+        case GGML_TYPE_IQ2_XXS: return mul_mat_vec_iq2_xxs_q8_1_cuda;
+        case GGML_TYPE_IQ2_XS: return mul_mat_vec_iq2_xs_q8_1_cuda;
+        case GGML_TYPE_IQ2_S: return mul_mat_vec_iq2_s_q8_1_cuda;
+        case GGML_TYPE_IQ3_XXS: return mul_mat_vec_iq3_xxs_q8_1_cuda;
+        case GGML_TYPE_IQ3_S: return mul_mat_vec_iq3_s_q8_1_cuda;
+        case GGML_TYPE_IQ1_S: return mul_mat_vec_iq1_s_q8_1_cuda;
+        case GGML_TYPE_IQ1_M: return mul_mat_vec_iq1_m_q8_1_cuda;
+        case GGML_TYPE_IQ4_NL: return mul_mat_vec_iq4_nl_q8_1_cuda;
+        case GGML_TYPE_MXFP4: return mul_mat_vec_mxfp4_q8_1_cuda;
+        case GGML_TYPE_IQ4_XS: return mul_mat_vec_iq4_xs_q8_1_cuda;
+        case GGML_TYPE_TQ2_T: return mul_mat_vec_tq2_t_q8_1_cuda;
+        case GGML_TYPE_TQK6: return mul_mat_vec_tqk6_q8_1_cuda;
+        case GGML_TYPE_TQK7: return mul_mat_vec_tqk7_q8_1_cuda;
+        case GGML_TYPE_TQP5: return mul_mat_vec_tqp5_q8_1_cuda;
+        case GGML_TYPE_TQP6: return mul_mat_vec_tqp6_q8_1_cuda;
+        case GGML_TYPE_TQP7: return mul_mat_vec_tqp7_q8_1_cuda;
+        default: return iqk_get_mmvq_launcher(type);
+    }
+}
+
+bool ggml_cuda_mmvq_type_supported(ggml_type type) {
+    return get_mmvq_launcher(type) != nullptr;
+}
+
 static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggml_type type,
         const int64_t ne00, const int64_t ne0, const int64_t ne2,
         const int64_t nb02, const int64_t nb12, const int64_t nb2, const int64_t ids_nb0, const int64_t bias_nb1,
@@ -45,6 +85,7 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
         return;
     }
 
+    const size_t row_size = ggml_row_size(type, ne00);
     mmvq_args args{/* vx_u     */ src0_dd_u,
                    /* vx_g     */ src0_dd_g,
                    /* bias_u   */ bias_u,
@@ -66,138 +107,13 @@ static void ggml_cuda_op_mul_mat_vec_q_impl(ggml_backend_cuda_context & ctx, ggm
                    /* unary_op */ unary_op,
                    /* limit    */ limit > 1e-6f ? limit : INFINITY,
                    /* beta     */ beta,
-                   /* beta_linear */ beta_linear
+                   /* beta_linear */ beta_linear,
+                   row_size, row_size, uint64_t(nb02)
     };
 
-    switch (type) {
-        case GGML_TYPE_Q2_0:
-            mul_mat_vec_q2_0_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q4_0:
-            mul_mat_vec_q4_0_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q4_1:
-            mul_mat_vec_q4_1_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q5_0:
-            mul_mat_vec_q5_0_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q5_1:
-            mul_mat_vec_q5_1_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q6_0:
-            mul_mat_vec_q6_0_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q8_0:
-            mul_mat_vec_q8_0_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q2_K:
-            mul_mat_vec_q2_K_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q3_K:
-            mul_mat_vec_q3_K_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q4_K:
-            mul_mat_vec_q4_K_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q5_K:
-            mul_mat_vec_q5_K_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_Q6_K:
-            mul_mat_vec_q6_K_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ2_XXS:
-            mul_mat_vec_iq2_xxs_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ2_XS:
-            mul_mat_vec_iq2_xs_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ2_S:
-            mul_mat_vec_iq2_s_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ3_XXS:
-            mul_mat_vec_iq3_xxs_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ3_S:
-            mul_mat_vec_iq3_s_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ1_S:
-            mul_mat_vec_iq1_s_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ1_M:
-            mul_mat_vec_iq1_m_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ4_NL:
-            mul_mat_vec_iq4_nl_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_MXFP4:
-            mul_mat_vec_mxfp4_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ4_XS:
-            mul_mat_vec_iq4_xs_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQ2_T:
-            mul_mat_vec_tq2_t_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQK6:
-            mul_mat_vec_tqk6_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQK7:
-            mul_mat_vec_tqk7_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQP5:
-            mul_mat_vec_tqp5_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQP6:
-            mul_mat_vec_tqp6_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_TQP7:
-            mul_mat_vec_tqp7_q8_1_cuda(args, stream);
-            break;
-        case GGML_TYPE_IQ1_BN:
-        case GGML_TYPE_IQ2_BN:
-        case GGML_TYPE_PQ2_0:
-        case GGML_TYPE_IQ2_K:
-        case GGML_TYPE_IQ3_K:
-        case GGML_TYPE_IQ2_KL:
-        case GGML_TYPE_IQ3_KS:
-        case GGML_TYPE_IQ4_K:
-        case GGML_TYPE_IQ4_KS:
-        case GGML_TYPE_NVFP4_KS:
-        case GGML_TYPE_IQ4_KSS:
-        case GGML_TYPE_IQ4_NT:
-        case GGML_TYPE_IQ3_NT:
-        case GGML_TYPE_IQ1_KT:
-        case GGML_TYPE_IQ2_KT:
-        case GGML_TYPE_IQ3_KT:
-        case GGML_TYPE_IQ4_KT:
-        case GGML_TYPE_IQ2_KS:
-        case GGML_TYPE_IQ5_K:
-        case GGML_TYPE_IQ5_KS:
-        case GGML_TYPE_IQ6_K:
-        case GGML_TYPE_IQ2_K_R4:
-        case GGML_TYPE_MXFP4_R8:
-        case GGML_TYPE_IQ3_K_R4:
-        case GGML_TYPE_Q3_K_R4:
-        case GGML_TYPE_IQ3_S_R4:
-        case GGML_TYPE_IQ2_S_R4:
-        case GGML_TYPE_IQ3_XXS_R4:
-        case GGML_TYPE_IQ4_K_R4:
-        case GGML_TYPE_IQ4_KS_R4:
-        case GGML_TYPE_IQ5_K_R4:
-        case GGML_TYPE_IQ5_KS_R4:
-        case GGML_TYPE_IQ1_S_R4:
-        case GGML_TYPE_IQ1_M_R4:
-        case GGML_TYPE_IQ3_KS_R16:
-        case GGML_TYPE_IQ4_KS_R16:
-        case GGML_TYPE_IQ5_KS_R16:
-            iqk_mul_mat_vec_q(type, args, stream);
-            break;
-        default:
-            GGML_ABORT("fatal error");
-            break;
-    }
-
+    auto launch = get_mmvq_launcher(type);
+    GGML_ASSERT(launch);
+    launch(args, stream);
 }
 
 void ggml_cuda_op_mul_mat_vec_q_3D(
@@ -317,11 +233,7 @@ void ggml_cuda_op_fused_mul_mat_vec_q_id(ggml_backend_cuda_context & ctx,
     const int64_t src1_padded_row_size, ggml_unary_op unary_op, float limit, float beta, float beta_linear, cudaStream_t stream) {
 
     if (!bias_u && !bias_g) {
-        GGML_ASSERT(unary_op == GGML_UNARY_OP_SILU ||
-                    unary_op == GGML_UNARY_OP_RELU ||
-                    unary_op == GGML_UNARY_OP_GELU ||
-                    unary_op == GGML_UNARY_OP_SWIGLU_OAI ||
-                    unary_op == GGML_UNARY_OP_SITU_GLU);
+        GGML_ASSERT(ggml_cuda_mmvq_unary_supported(unary_op));
     } else {
         GGML_ASSERT(unary_op == GGML_UNARY_OP_SWIGLU_OAI || unary_op == GGML_UNARY_OP_SITU_GLU);
         GGML_ASSERT(bias_u && bias_g);
@@ -385,10 +297,13 @@ bool ggml_cuda_op_mul_mat_vec_nt_dual(const ggml_tensor * src0_u, const ggml_ten
                     GGML_UNARY_OP_COUNT,
                     INFINITY,
                     0.0f,
-                    0.0f,
-                    dst_g
+                    0.0f
     };
-    iqk_mul_mat_vec_q(src0_u->type, args, stream);
+    args.row_size_u = src0_u->nb[1];
+    args.row_size_g = src0_g->nb[1];
+    args.gate_nb2 = src0_g->nb[2];
+    args.dst_g = dst_g;
+    iqk_get_mmvq_launcher(src0_u->type)(args, stream);
     return true;
 }
 
@@ -417,82 +332,38 @@ bool ggml_cuda_op_mul_mat_vec_nt_dual_id(const ggml_tensor * src0_u, const ggml_
                     GGML_UNARY_OP_COUNT,
                     INFINITY,
                     0.0f,
-                    0.0f,
-                    dst_g
+                    0.0f
     };
-    iqk_mul_mat_vec_q(src0_u->type, args, stream);
+    args.row_size_u = src0_u->nb[1];
+    args.row_size_g = src0_g->nb[1];
+    args.gate_nb2 = src0_g->nb[2];
+    args.dst_g = dst_g;
+    iqk_get_mmvq_launcher(src0_u->type)(args, stream);
     return true;
 }
 
-bool ggml_cuda_mmvq_type_supported(ggml_type src0_type) {
-    switch (src0_type) {
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q4_1:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q5_1:
-        case GGML_TYPE_Q6_0:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ1_BN:
-        case GGML_TYPE_IQ2_BN:
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_PQ2_0:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_MXFP4:
-        case GGML_TYPE_MXFP4_R8:
-        case GGML_TYPE_NVFP4_KS:
-        case GGML_TYPE_IQ4_XS:
-        case GGML_TYPE_IQ2_K:
-        case GGML_TYPE_IQ2_KL:
-        case GGML_TYPE_IQ3_KS:
-        case GGML_TYPE_IQ3_K:
-        case GGML_TYPE_IQ4_K:
-        case GGML_TYPE_IQ4_KS:
-        case GGML_TYPE_IQ4_KSS:
-        case GGML_TYPE_IQ4_NT:
-        case GGML_TYPE_IQ3_NT:
-        case GGML_TYPE_IQ2_KS:
-        case GGML_TYPE_IQ5_K:
-        case GGML_TYPE_IQ5_KS:
-        case GGML_TYPE_IQ6_K:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ2_K_R4:
-        case GGML_TYPE_IQ3_K_R4:
-        case GGML_TYPE_Q3_K_R4:
-        case GGML_TYPE_IQ3_S_R4:
-        case GGML_TYPE_IQ2_S_R4:
-        case GGML_TYPE_IQ3_XXS_R4:
-        case GGML_TYPE_IQ4_K_R4:
-        case GGML_TYPE_IQ4_KS_R4:
-        case GGML_TYPE_IQ5_K_R4:
-        case GGML_TYPE_IQ5_KS_R4:
-        case GGML_TYPE_IQ1_S_R4:
-        case GGML_TYPE_IQ1_M_R4:
-        case GGML_TYPE_IQ1_KT:
-        case GGML_TYPE_IQ2_KT:
-        case GGML_TYPE_IQ3_KT:
-        case GGML_TYPE_IQ4_KT:
-        case GGML_TYPE_IQ4_KS_R16:
-        case GGML_TYPE_IQ5_KS_R16:
-        case GGML_TYPE_IQ3_KS_R16:
-        case GGML_TYPE_TQ2_T:
-        case GGML_TYPE_TQK6:
-        case GGML_TYPE_TQK7:
-        case GGML_TYPE_TQP5:
-        case GGML_TYPE_TQP6:
-        case GGML_TYPE_TQP7:
-            return true;
-        default:
-            return false;
-    }
+void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool fused = dst->op == GGML_OP_MOE_FUSED_UP_GATE;
+    const auto * w = dst->src[0];
+    const auto * gate = fused && dst->src[1] ? dst->src[1] : w;
+    const auto * x = dst->src[fused ? 2 : 1];
+    const auto * ids = dst->src[fused ? 3 : 2];
+    auto stream = ctx.stream();
+    const int padded = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING);
+    const size_t qrow = ggml_row_size(GGML_TYPE_Q8_1, padded);
+    const int nrows = ggml_nrows(x);
+    ggml_cuda_pool_alloc<char> q(ctx.pool(), qrow*nrows);
+    quantize_row_q8_1_cuda((const float *)x->data, q.get(), x->ne[0], nrows, 1, padded, w->type, stream);
+    const char * up = (const char *)w->data;
+    if (fused && !dst->src[1]) up += dst->ne[0]*w->nb[1];
+    const auto * params = (const float *)dst->op_params;
+    mmvq_args args{up, fused ? gate->data : nullptr, nullptr, nullptr, q.get(), (float *)dst->data, (const char *)ids->data,
+        int(x->ne[0]), int(dst->ne[0]), padded, 1, int(dst->ne[0]), int(ids->ne[0]),
+        w->nb[2], x->ne[1] == 1 ? 0 : qrow, dst->nb[1], ids->nb[0], 0,
+        fused ? (ggml_unary_op)dst->op_params[0] : GGML_UNARY_OP_COUNT, params[1] > 1e-6f ? params[1] : INFINITY, params[2], params[3],
+        w->nb[1], gate->nb[1], gate->nb[2], int(dst->ne[2]),
+        x->ne[1] > 1 && x->ne[1] < ids->ne[0] ? int(x->ne[1]) : 0,
+        ids->nb[1], qrow*x->ne[1], dst->nb[2]};
+    get_mmvq_launcher(w->type)(args, stream);
+    CUDA_CHECK(cudaGetLastError());
 }

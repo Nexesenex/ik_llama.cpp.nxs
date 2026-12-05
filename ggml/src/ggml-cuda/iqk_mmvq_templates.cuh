@@ -182,7 +182,7 @@ template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y,
 static __device__ void iqk_fused_mul_mat_vec_q_kernel(
     const void * __restrict__ vup, const void * __restrict__ vgate, const void * __restrict__ vy, float * __restrict__ dst,
     const float * __restrict__ bias_u, const float * __restrict__ bias_g,
-    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size, const int64_t gate_row_size,
     ggml_unary_op unary_op, float limit, float beta, float beta_linear) {
 
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
@@ -223,13 +223,13 @@ static __device__ void iqk_fused_mul_mat_vec_q_kernel(
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
                     vec_dot_q_cuda((const void *)((const char *)vup + (row0 + i)*row_size),
                             &y[j*blocks_per_col_y + kby], kbx, kqs, &tmp_u[j][i]);
-                    vec_dot_q_cuda((const void *)((const char *)vgate + (row0 + i)*row_size),
+                    vec_dot_q_cuda((const void *)((const char *)vgate + (row0 + i)*gate_row_size),
                             &y[j*blocks_per_col_y + kby], kbx, kqs, &tmp_g[j][i]);
                 }
             } else {
                 vec_dot_q_cuda((const void *)((const char *)vup + actual_row0*row_size),
                     &y[j*blocks_per_col_y + kby], kbx, kqs, tmp_u[j]);
-                vec_dot_q_cuda((const void *)((const char *)vgate + actual_row0*row_size),
+                vec_dot_q_cuda((const void *)((const char *)vgate + actual_row0*gate_row_size),
                     &y[j*blocks_per_col_y + kby], kbx, kqs, tmp_g[j]);
             }
         }
@@ -246,13 +246,13 @@ static __device__ void iqk_fused_mul_mat_vec_q_kernel(
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
                         vec_dot_tail((const void *)((const char *)vup + (row0 + i)*row_size),
                                 &y[j*blocks_per_col_y + kby], kbx, kqs, nt, &tmp_u[j][i]);
-                        vec_dot_tail((const void *)((const char *)vgate + (row0 + i)*row_size),
+                        vec_dot_tail((const void *)((const char *)vgate + (row0 + i)*gate_row_size),
                                 &y[j*blocks_per_col_y + kby], kbx, kqs, nt, &tmp_g[j][i]);
                     }
                 } else {
                     vec_dot_tail((const void *)((const char *)vup + actual_row0*row_size),
                         &y[j*blocks_per_col_y + kby], kbx, kqs, nt, tmp_u[j]);
-                    vec_dot_tail((const void *)((const char *)vgate + actual_row0*row_size),
+                    vec_dot_tail((const void *)((const char *)vgate + actual_row0*gate_row_size),
                         &y[j*blocks_per_col_y + kby], kbx, kqs, nt, tmp_g[j]);
                 }
             }
@@ -346,11 +346,7 @@ __launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, n_interleaved == 1 && ncols_
 __launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, n_interleaved == 1 && ncols_y >= 5 && ncols_y <= 8 && type != GGML_TYPE_IQ6_K ? 6 : 1)
 #endif
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
-static __global__ void iqk_mul_mat_vec_q(
-    const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
-    const char * __restrict__ ids_data, const void * __restrict__ bias,
-    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
-    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0, const int64_t bias_nb1) {
+static __global__ void iqk_mul_mat_vec_q(const mmvq_args args) {
 #if __CUDA_ARCH__ != CC_PASCAL
     // more than 8 columns is only used on sm_60, see ggml_cuda_mmvq_max_batch_size()
     if constexpr (ncols_y > 8) {
@@ -358,17 +354,18 @@ static __global__ void iqk_mul_mat_vec_q(
         return;
     }
 #endif // __CUDA_ARCH__ != CC_PASCAL
-    int i2 = blockIdx.y;
-    int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
-    if (i02 < 0) return;
-    const char * cx = (const char *)vx + i02*nb02;
-    const char * cy = (const char *)vy + i2*nb12;
-    char * cdst = (char *)dst + i2*nb2;
-    const float * b = (const float *)(bias ? ids_data ? (const char *)bias + i02*bias_nb1 : bias : nullptr);
+    const int expert = args.expert();
+    if (expert < 0) {
+        return;
+    }
+    const char * up = (const char *)args.vx_u + expert*args.nb02;
+    const float * bias = (const float *)(args.bias_u ? (const char *)args.bias_u + expert*args.bias_nb1 : nullptr);
     if constexpr (short_rows) {
-        iqk_mul_mat_vec_q_short_rows_kernel<type, vdr, vec_dot_q_cuda, vec_dot_tail>(cx, cy, b, (float *)cdst, ncols_x, nrows_x, row_size);
+        iqk_mul_mat_vec_q_short_rows_kernel<type, vdr, vec_dot_q_cuda, vec_dot_tail>(
+            up, args.input(), bias, args.output(), args.ncols_x, args.nrows_x, args.row_size_u);
     } else {
-        iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, ncols_y, n_interleaved, vec_dot_tail>(cx, cy, b, (float *)cdst, ncols_x, nrows_x, nrows_y, nrows_dst, row_size);
+        iqk_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, ncols_y, n_interleaved, vec_dot_tail>(
+            up, args.input(), bias, args.output(), args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, args.row_size_u);
     }
 }
 
@@ -377,24 +374,19 @@ template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int ncols_y,
 // tell the compiler to use as many registers as it wants, see nwarps definition below
 __launch_bounds__((ncols_y <= 4 ? 4 : 2)*WARP_SIZE, 1)
 #endif // !(defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__))
-static __global__ void iqk_fused_mul_mat_vec_q(
-    const void * __restrict__ vx_u, const void * __restrict__ vx_g, const void * __restrict__ vy, float * __restrict__ dst,
-    const char * __restrict__ ids_data, const void * __restrict__ bias_u, const void * __restrict__ bias_g, const uint64_t bias_nb1,
-    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst, const int64_t row_size,
-    const uint64_t nb02, const uint64_t nb12, const uint64_t nb2, const int64_t ids_nb0, ggml_unary_op unary_op, float limit, float beta, float beta_linear) {
+static __global__ void iqk_fused_mul_mat_vec_q(const mmvq_args args) {
 
-    int i2 = blockIdx.y;
-    int i02 = ids_data ? *(const int *)(ids_data + i2*ids_nb0) : i2;
-    if (i02 < 0) return;
-    const char * cx_u = (const char *)vx_u + i02*nb02;
-    const char * cx_g = (const char *)vx_g + i02*nb02;
-    const char * cy = (const char *)vy + i2*nb12;
-    const float * cx_u_b = bias_u ? (const float *)((const char *)bias_u + i02*bias_nb1) : nullptr;
-    const float * cx_g_b = bias_g ? (const float *)((const char *)bias_g + i02*bias_nb1) : nullptr;
-    char * cdst = (char *)dst + i2*nb2;
+    const int expert = args.expert();
+    if (expert < 0) {
+        return;
+    }
+    const char * up = (const char *)args.vx_u + expert*args.nb02;
+    const char * gate = (const char *)args.vx_g + expert*args.gate_nb2;
+    const float * bias_u = (const float *)(args.bias_u ? (const char *)args.bias_u + expert*args.bias_nb1 : nullptr);
+    const float * bias_g = (const float *)(args.bias_g ? (const char *)args.bias_g + expert*args.bias_nb1 : nullptr);
     iqk_fused_mul_mat_vec_q_kernel<type, vdr, vec_dot_q_cuda, ncols_y, n_interleaved, vec_dot_tail>(
-            cx_u, cx_g, cy, (float *)cdst, cx_u_b, cx_g_b,
-            ncols_x, nrows_x, nrows_y, nrows_dst, row_size, unary_op, limit, beta, beta_linear);
+        up, gate, args.input(), args.output(), bias_u, bias_g, args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
+        args.row_size_u, args.row_size_g, args.unary_op, args.limit, args.beta, args.beta_linear);
 }
 
 template <ggml_type type, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int n_interleaved = 1, vec_dot_q_tail_cuda_t vec_dot_tail = nullptr>
@@ -433,68 +425,34 @@ static void iqk_mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) 
         }
     }
     const int64_t nblocks = (args.nrows_x + rows_per_cuda_block - 1) / rows_per_cuda_block;
-    const dim3 block_nums(nblocks, args.ne2, 1);
+    const dim3 block_nums(nblocks, args.ne2, args.n_tokens);
     const dim3 block_dims(WARP_SIZE, nwarps, 1);
-
-    const int64_t row_size = ggml_row_size(type, args.ncols_x);
 
     if (args.vx_u && args.vx_g && args.unary_op != GGML_UNARY_OP_COUNT) {
     switch (args.ncols_y) {
         case 1:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 2:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 2, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 2, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 3:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 3, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 3, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 4:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 4, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 4, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 5:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 5, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 5, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 6:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 6, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 6, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 7:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 7, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 7, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 8:
-            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 8, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vx_g, args.vy, args.dst,
-                    args.ids_data, args.bias_u, args.bias_g, args.bias_nb1,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst, row_size,
-                    args.nb02, args.nb12, args.nb2, args.ids_nb0, args.unary_op, args.limit, args.beta, args.beta_linear);
+            iqk_fused_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 8, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         default:
             GGML_ASSERT(false);
@@ -506,93 +464,54 @@ static void iqk_mul_mat_vec_q_cuda(const mmvq_args & args, cudaStream_t stream) 
 #if !defined(GGML_USE_MUSA)
             if constexpr (n_interleaved == 1) {
                 if (GGML_CUDA_CC_IS_NVIDIA(cc) && args.ncols_x <= iqk_mmvq_short_row_max) {
-                    const dim3 block_nums_s((args.nrows_x + block_dims.y - 1) / block_dims.y, args.ne2, 1);
-                    iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, 1, vec_dot_tail, true><<<block_nums_s, block_dims, 0, stream>>>(
-                            args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                            args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                            row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+                    const dim3 block_nums_s((args.nrows_x + block_dims.y - 1) / block_dims.y, args.ne2, args.n_tokens);
+                    iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, 1, vec_dot_tail, true><<<block_nums_s, block_dims, 0, stream>>>(args);
                     break;
                 }
             }
 #endif // !defined(GGML_USE_MUSA)
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 1, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 2:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 2, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 2, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 3:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 3, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 3, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 4:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 4, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 4, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 5:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 5, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 5, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 6:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 6, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 6, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 7:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 7, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 7, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         case 8:
-            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 8, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                    args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                    args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                    row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+            iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 8, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             break;
         // 9-12 columns are only used on sm_60, so instantiate these kernels only when it is a compiled arch
         case 9:
             if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
-                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 9, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                        row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 9, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             }
             break;
         case 10:
             if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
-                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 10, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                        row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 10, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             }
             break;
         case 11:
             if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
-                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 11, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                        row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 11, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             }
             break;
         case 12:
             if constexpr (ggml_cuda_has_arch(CC_PASCAL)) {
-                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 12, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(
-                        args.vx_u, args.vy, args.dst, args.ids_data, args.bias_u,
-                        args.ncols_x, args.nrows_x, args.nrows_y, args.nrows_dst,
-                        row_size, args.nb02, args.nb12, args.nb2, args.ids_nb0, args.bias_nb1);
+                iqk_mul_mat_vec_q<type, vdr, vec_dot_q_cuda, 12, n_interleaved, vec_dot_tail><<<block_nums, block_dims, 0, stream>>>(args);
             }
             break;
         default:

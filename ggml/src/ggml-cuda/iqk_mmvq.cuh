@@ -8,5 +8,6 @@
 
 struct mmvq_args;
 
-void iqk_mul_mat_vec_q(ggml_type type, const mmvq_args & args, cudaStream_t stream);
+using mmvq_launcher = void (*)(const mmvq_args &, cudaStream_t);
+mmvq_launcher iqk_get_mmvq_launcher(ggml_type type);
 

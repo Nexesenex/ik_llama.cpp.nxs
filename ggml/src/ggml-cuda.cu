@@ -3756,6 +3756,21 @@ static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tens
     CUDA_CHECK(cudaGetLastError());
 }
 
+static bool ggml_cuda_can_batch_mmvq_id(const ggml_tensor * dst, int device) {
+    if (dst->ne[2] < 2 || dst->ne[2] > MMVQ_MAX_BATCH_SIZE) return false;
+    const auto * w = dst->src[0];
+    if (!ggml_cuda_mmvq_type_supported(w->type)) return false;
+    const bool fused = dst->op == GGML_OP_MOE_FUSED_UP_GATE;
+    if (fused && (dst->src[4] || dst->src[5] || !ggml_cuda_mmvq_unary_supported((ggml_unary_op)dst->op_params[0]))) return false;
+    const auto * x = dst->src[fused ? 2 : 1];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return false;
+    if (!ggml_backend_buffer_is_cuda(w->buffer) || ((ggml_backend_cuda_buffer_context *)w->buffer->context)->device != device) return false;
+    for (int j = 1; j <= (fused ? 3 : 2); ++j) {
+        if (dst->src[j] && dst->src[j]->buffer->buft != w->buffer->buft) return false;
+    }
+    return dst->buffer->buft == w->buffer->buft;
+}
+
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * next) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -3765,6 +3780,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     if (ggml_cuda_mul_mat_id_thin_ok(dst)) {
         ggml_cuda_mul_mat_id_thin(ctx, dst);
+        return false;
+    }
+
+    if (ggml_cuda_can_batch_mmvq_id(dst, ctx.device)) {
+        ggml_cuda_batch_mmvq_id(ctx, dst);
         return false;
     }
 
@@ -4149,6 +4169,11 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
     if (f8) {
         const int last = ggml_cuda_moe_up_gate_f8(ctx, dst, graph, i, next, hada);
         if (last >= 0) return last;
+    }
+
+    if (ggml_cuda_can_batch_mmvq_id(dst, ctx.device)) {
+        ggml_cuda_batch_mmvq_id(ctx, dst);
+        return i;
     }
 
     if (src1->ne[1] == 1 && src1->ne[2] <= 8 && src1->ne[3] == 1 &&
@@ -6061,6 +6086,9 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_backend_cud
             break;
         }
 
+        if ((node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_MOE_FUSED_UP_GATE) &&
+            ggml_cuda_can_batch_mmvq_id(node, ctx.device)) continue;
+
         if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cuda_mul_mat_id_thin_ok(node)) {
             auto src0 = node->src[0];
             auto src1 = node->src[1];
@@ -6141,7 +6169,7 @@ static bool check_node_graph_compatibility_and_refresh_copy_ops(ggml_backend_cud
     if (use_cuda_graph) {
         graph->use_cpy_indirection = true;
         // copy pointers to GPU so they can be accessed via indirection within CUDA graph
-        ggml_cuda_cpy_dest_ptrs_copy(graph, graph->cpy_dest_ptrs.data(), graph->cpy_dest_ptrs.size(), stream);
+        ggml_cuda_cpy_dest_ptrs_copy(graph, graph->cpy_dest_ptrs.data(), graph->cpy_dest_ptrs.size(), ctx.stream());
     } else {
         graph->use_cpy_indirection = false;
     }
