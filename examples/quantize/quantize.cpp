@@ -181,7 +181,7 @@ static void usage(const char * executable, int exit_code = 1) {
     printf("  -dr, --dry-run: show what would be quantized without actually writing the output file\n");
     printf("  --slab-size N: process tensors larger than N MiB of f32 in slabs of up to N MiB, or of one expert slice or row group if that is larger (default: 1024, 0 = never)\n");
     printf("  --prefetch [N]: prefetch next N same-kind tensors in RAM while quantizing (dense ffn up/gate/down, exps up/gate/down, PLE/engram, output.weight); disabled by default, enabled with default 1 when flag is given without N\n");
-    printf("  --cuda-quantize: quantize IQ4_KT, IQ3_KT, IQ2_KT, IQ1_KT, IQ3_KS, IQ4_KS, IQ4_KS_R4, IQ4_KS_R16, IQ5_KS, IQ5_KS_R4, IQ4_NT and IQ3_NT tensors on a CUDA device; other types use the CPU\n");
+    printf("  --cuda-quantize: use CUDA for bit-exact block quantization (legacy, K, IQ and KT/KS/NT types); other types use the CPU\n");
     printf("  -dev DEVICES, --device DEVICES: CUDA device(s) for --cuda-quantize (default CUDA0; 2+ devices = row-split, e.g. -dev CUDA0,CUDA1)\n");
     printf("  -ts SPLIT, --tensor-split SPLIT: row-split shares for 2+ GPUs (e.g. -ts 3,3,2; equal when absent; requires -dev/--device with 2+ CUDA devices)\n");
     printf("  --include-weights tensor_name: use importance matrix for this/these tensor(s)\n");

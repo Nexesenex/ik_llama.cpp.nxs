@@ -40,7 +40,9 @@ tensors never hit this (proven by e2e SHAs).
 
 ## 3. Kernel design (`ggml/src/ggml-cuda/qleg-encoder.cu`, `qk-encoder.cu`, `iq-encoder.cu`)
 
-- Plain: warp per 32-block, shuffle reductions, lane 0 stores scales.
+- Plain legacy encoders (Q8_0/Q4_0/Q5_0/Q5_1/Q4_1) replay the CPU refs in
+  one thread per block; the other families keep their own tiling (KT uses
+  warp-per-32-block with shuffle reductions).
 - OLS/imatrix/codebook: one thread per block (superblock for XS), shared
   helpers (`iq4nl_opt_block_device`, pack helpers, warp argmax/minmax/nibble
   helpers); `make_qkx3` replay uses double RN intrinsics.
@@ -54,10 +56,11 @@ tensors never hit this (proven by e2e SHAs).
 ## 4. Integration
 
 `llama_model_quantize_params` gains `cuda_quantize` (default false) and
-`cuda_device` (default 0); CLI `--cuda-quantize` plus `--cuda-device N`
-(alias `--device N`). `do_quantize()` calls the single entry (`--symmetric-q40`
-keeps Q4_0 on the CPU); nonzero output is validated (`ggml_validate_row_data`),
-zero falls back to `ggml_quantize_chunk`. Non-CUDA builds warn and ignore.
+`cuda_quantize_device` (default 0); CLI `--cuda-quantize` plus
+`-dev/--device DEVICES` and `-ts/--tensor-split SPLIT` for row-split.
+`do_quantize()` calls the single entry (`--symmetric-q40` keeps Q4_0 on the
+CPU); nonzero output is validated (`ggml_validate_row_data`), zero falls back
+to `ggml_quantize_chunk`. Non-CUDA builds warn and ignore.
 
 ## 5. Validation (`examples/unit_test_cuda`)
 
@@ -74,6 +77,6 @@ imatrix helps up to -0.6 on Q4_1).
 
 ## 6. Follow-ups
 
-- Q6_1, K-quants, IQ1/IQ2: CPU-only (scan-order-dependent searches).
+- Q6_1: CPU-only (no CUDA kernel).
 - Host-level read/write pipelining in llama-quantize untouched (shared code).
 - Q4_0/Q5_0 (and Q5_1/Q4_1) removable via bannered sections if requested.
