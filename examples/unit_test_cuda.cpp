@@ -107,9 +107,10 @@ static void ref_pack_q6_0(const uint8_t * L, uint8_t * qs, uint8_t * qh) {
     }
 }
 
-// REF quantize_row_q8_0_ref (ggml-quants.c); matches CPU Q6_0-fudge quirk via __float2half_rn.
+// REF quantize_row_q8_0_ref (ggml-quants.c); weighted OLS (w=v*v) + Q8_0 fudge,
+// stored scale only.
 static void ref_quantize_q8_0(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
-    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q6_0); // match CPU quirk
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q8_0);
     const int64_t nb = (nrows*n_per_row)/QK8_0;
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * xb = src + ib*QK8_0;
@@ -117,16 +118,27 @@ static void ref_quantize_q8_0(void * dst, const float * src, int64_t nrows, int6
 
         float amax = 0.0f;
         for (int j = 0; j < QK8_0; ++j) {
-            amax = fmaxf(amax, fabsf(xb[j]));
+            const float av = fabsf(xb[j]);
+            amax = amax > av ? amax : av; // MAX() from the ref
         }
 
-        const float d  = fudge*(amax/127.0f);
+        const float d  = amax/127.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(d));
+        float sumqx = 0, sumq2 = 0;
         for (int j = 0; j < QK8_0; ++j) {
-            yb->qs[j] = (int8_t)roundf(xb[j]*id);
+            const float v = xb[j];
+            const float x0 = v*id;
+            const int8_t xi = (int8_t)roundf(x0);
+            const float q = xi;
+            const float w = v*v;
+            sumqx += w*q*v;
+            sumq2 += w*q*q;
+            yb->qs[j] = xi;
         }
+
+        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(
+                sumq2 > 0 ? fudge*sumqx/sumq2 : fudge*d));
     }
 }
 
@@ -137,8 +149,8 @@ static void ref_quantize_q8_0_imatrix_plain(void * dst, const float * src, int64
     ref_quantize_q8_0(dst, src, nrows, n_per_row);
 }
 
-// Local copy of quantize_row_q4_0_ref (ggml/src/ggml-quants.c:673).
-// HEAD CPU stores FP16(fudge*d); codes use id=1/(fudge*d).
+// Local copy of quantize_row_q4_0_ref (ggml-quants.c): weighted OLS (w=v*v),
+// fudge scales the stored d only; codes use the un-fudged scale.
 static void ref_quantize_q4_0(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
     const int64_t nb = (nrows*n_per_row)/QK4_0;
@@ -157,18 +169,26 @@ static void ref_quantize_q4_0(void * dst, const float * src, int64_t nrows, int6
             }
         }
 
-        const float d  = fudge*(max/-8.0f);
+        const float d  = max/-8.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(d));
-
+        float sumqx = 0, sumq2 = 0;
         // MIN(15, (int8_t)(x*id + 8.5f)): truncation toward zero, then clamp.
         // |x*id| <= 8 so the truncation is always in [0, 16] -> nibble [0, 15].
         for (int j = 0; j < QK4_0/2; ++j) {
             const uint8_t xi0 = (uint8_t)std::min(15, (int)(int8_t)(xb[j]*id + 8.5f));
             const uint8_t xi1 = (uint8_t)std::min(15, (int)(int8_t)(xb[j + QK4_0/2]*id + 8.5f));
+            const float q0 = xi0 - 8;
+            const float q1 = xi1 - 8;
+            const float w0 = xb[j]*xb[j];
+            const float w1 = xb[j + QK4_0/2]*xb[j + QK4_0/2];
+            sumqx += w0*q0*xb[j] + w1*q1*xb[j + QK4_0/2];
+            sumq2 += w0*q0*q0 + w1*q1*q1;
             yb->qs[j] = (uint8_t)(xi0 | (xi1 << 4));
         }
+
+        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(
+                sumq2 > 0 ? fudge*sumqx/sumq2 : fudge*d));
     }
 }
 
@@ -355,9 +375,11 @@ static void ref_quantize_q4_0_imatrix(void * dst, const float * src, int64_t nro
     }
 }
 
-// Local copy of quantize_row_q4_1_ref (ggml-quants.c:718). No fudge, MIN(15)
-// clamp. Q4_1 ignores symmetric_q4_0 on the CPU.
+// Local copy of quantize_row_q4_1_ref (ggml-quants.c): weighted OLS (w=v*v),
+// MIN(15) clamp, fudge on d only; m and the codes use the un-fudged scale.
+// Q4_1 ignores symmetric_q4_0 on the CPU.
 static void ref_quantize_q4_1(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_1);
     const int64_t nb = (nrows*n_per_row)/QK4_1;
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * xb = src + ib*QK4_1;
@@ -373,18 +395,28 @@ static void ref_quantize_q4_1(void * dst, const float * src, int64_t nrows, int6
         const float d  = (mx - mn)/15.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(d));
         yb->m = (ggml_half)__half_as_ushort(__float2half_rn(mn));
 
+        float sumqx = 0, sumq2 = 0;
         for (int j = 0; j < QK4_1/2; ++j) {
             const uint8_t xi0 = (uint8_t)std::min(15, (int)(int8_t)((xb[j] - mn)*id + 0.5f));
             const uint8_t xi1 = (uint8_t)std::min(15, (int)(int8_t)((xb[j + QK4_1/2] - mn)*id + 0.5f));
+            const float q0 = xi0;
+            const float q1 = xi1;
+            const float w0 = xb[j]*xb[j];
+            const float w1 = xb[j + QK4_1/2]*xb[j + QK4_1/2];
+            sumqx += w0*q0*(xb[j] - mn) + w1*q1*(xb[j + QK4_1/2] - mn);
+            sumq2 += w0*q0*q0 + w1*q1*q1;
             yb->qs[j] = (uint8_t)(xi0 | (xi1 << 4));
         }
+
+        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(
+                sumq2 > 0 ? fudge*sumqx/sumq2 : fudge*d));
     }
 }
 
-// REF quantize_row_q5_0_ref (ggml-quants.c:757); 5th bit packs into LE qh bitmap.
+// REF quantize_row_q5_0_ref (ggml-quants.c): weighted OLS (w=v*v), fudge on
+// the stored d only; 5th bit packs into the LE qh bitmap.
 static void ref_quantize_q5_0(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_0);
     const int64_t nb = (nrows*n_per_row)/QK5_0;
@@ -402,20 +434,27 @@ static void ref_quantize_q5_0(void * dst, const float * src, int64_t nrows, int6
             }
         }
 
-        const float d  = fudge*(max/-16.0f);
+        const float d  = max/-16.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(d));
-
         uint32_t qh = 0;
+        float sumqx = 0, sumq2 = 0;
         for (int j = 0; j < QK5_0/2; ++j) {
             const uint8_t xi0 = (uint8_t)std::min(31, (int)(int8_t)(xb[j]*id + 16.5f));
             const uint8_t xi1 = (uint8_t)std::min(31, (int)(int8_t)(xb[j + QK5_0/2]*id + 16.5f));
+            const float q0 = xi0 - 16;
+            const float q1 = xi1 - 16;
+            const float w0 = xb[j]*xb[j];
+            const float w1 = xb[j + QK5_0/2]*xb[j + QK5_0/2];
+            sumqx += w0*q0*xb[j] + w1*q1*xb[j + QK5_0/2];
+            sumq2 += w0*q0*q0 + w1*q1*q1;
             yb->qs[j] = (uint8_t)((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
             qh |= ((uint32_t)((xi0 & 0x10u) >> 4)) << (j + 0);
             qh |= ((uint32_t)((xi1 & 0x10u) >> 4)) << (j + QK5_0/2);
         }
         memcpy(yb->qh, &qh, sizeof(qh));
+        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(
+                sumq2 > 0 ? fudge*sumqx/sumq2 : fudge*d));
     }
 }
 
@@ -476,9 +515,11 @@ static void ref_quantize_q5_0_imatrix(void * dst, const float * src, int64_t nro
     }
 }
 
-// Local copy of quantize_row_q5_1_ref (ggml-quants.c:809). No fudge, no clamp
-// (bug-compatible). min/max values are order-independent.
+// Local copy of quantize_row_q5_1_ref (ggml-quants.c): weighted OLS (w=v*v),
+// no clamp (bug-compatible), fudge on d only; m and codes use the un-fudged
+// scale. min/max values are order-independent.
 static void ref_quantize_q5_1(void * dst, const float * src, int64_t nrows, int64_t n_per_row) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_1);
     const int64_t nb = (nrows*n_per_row)/QK5_1;
     for (int64_t ib = 0; ib < nb; ++ib) {
         const float * xb = src + ib*QK5_1;
@@ -494,18 +535,26 @@ static void ref_quantize_q5_1(void * dst, const float * src, int64_t nrows, int6
         const float d  = (mx - mn)/31.0f;
         const float id = d ? 1.0f/d : 0.0f;
 
-        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(d));
         yb->m = (ggml_half)__half_as_ushort(__float2half_rn(mn));
 
         uint32_t qh = 0;
+        float sumqx = 0, sumq2 = 0;
         for (int j = 0; j < QK5_1/2; ++j) {
             const uint8_t xi0 = (uint8_t)((xb[j] - mn)*id + 0.5f);
             const uint8_t xi1 = (uint8_t)((xb[j + QK5_1/2] - mn)*id + 0.5f);
+            const float q0 = xi0;
+            const float q1 = xi1;
+            const float w0 = xb[j]*xb[j];
+            const float w1 = xb[j + QK5_1/2]*xb[j + QK5_1/2];
+            sumqx += w0*q0*(xb[j] - mn) + w1*q1*(xb[j + QK5_1/2] - mn);
+            sumq2 += w0*q0*q0 + w1*q1*q1;
             yb->qs[j] = (uint8_t)((xi0 & 0x0F) | ((xi1 & 0x0F) << 4));
             qh |= ((uint32_t)((xi0 & 0x10u) >> 4)) << (j + 0);
             qh |= ((uint32_t)((xi1 & 0x10u) >> 4)) << (j + QK5_1/2);
         }
         memcpy(yb->qh, &qh, sizeof(qh));
+        yb->d = (ggml_half)__half_as_ushort(__float2half_rn(
+                sumq2 > 0 ? fudge*sumqx/sumq2 : fudge*d));
     }
 }
 
@@ -662,9 +711,10 @@ static float ref_make_qkx3_quants(int n, int nmax, const float * x, const float 
     return scale;
 }
 
-// REF quantize_row_q5_1_impl: make_qkx3 (nmax=31), no fudge.
+// REF quantize_row_q5_1_impl: make_qkx3 (nmax=31) + fudge on d only.
 static void ref_quantize_q5_1_imatrix(void * dst, const float * src, int64_t nrows, int64_t n_per_row,
         const float * imatrix) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_1);
     for (int64_t irow = 0; irow < nrows; ++irow) {
         const float * x = src + irow*n_per_row;
         block_q5_1 * y = (block_q5_1 *)dst + irow*(n_per_row/QK5_1);
@@ -683,7 +733,7 @@ static void ref_quantize_q5_1_imatrix(void * dst, const float * src, int64_t nro
             float the_min;
             float d = ref_make_qkx3_quants(QK5_1, 31, xb, weight, L, &the_min, Laux, -0.9f, 0.05f, 36, false);
             // Bit-twiddle FP16 so NaN payload matches ggml_compute_fp32_to_fp16.
-            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(d);
+            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(fudge*d);
             y[ib].m = (ggml_half)fp32_to_fp16_ggml_host(-the_min);
 
             uint32_t qh = 0;
@@ -699,9 +749,10 @@ static void ref_quantize_q5_1_imatrix(void * dst, const float * src, int64_t nro
     }
 }
 
-// Local copy of quantize_row_q4_1_impl: make_qkx3 (nmax=15), no fudge.
+// Local copy of quantize_row_q4_1_impl: make_qkx3 (nmax=15) + fudge on d only.
 static void ref_quantize_q4_1_imatrix(void * dst, const float * src, int64_t nrows, int64_t n_per_row,
         const float * imatrix) {
+    const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_1);
     for (int64_t irow = 0; irow < nrows; ++irow) {
         const float * x = src + irow*n_per_row;
         block_q4_1 * y = (block_q4_1 *)dst + irow*(n_per_row/QK4_1);
@@ -720,7 +771,7 @@ static void ref_quantize_q4_1_imatrix(void * dst, const float * src, int64_t nro
             float the_min;
             float d = ref_make_qkx3_quants(QK4_1, 15, xb, weight, L, &the_min, Laux, -0.9f, 0.05f, 36, false);
             // bit-twiddle FP16 (see Q5_1 imatrix ref): NaN payload must match.
-            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(d);
+            y[ib].d = (ggml_half)fp32_to_fp16_ggml_host(fudge*d);
             y[ib].m = (ggml_half)fp32_to_fp16_ggml_host(-the_min);
             for (int j = 0; j < QK4_1/2; ++j) {
                 y[ib].qs[j] = (uint8_t)(L[j] | (L[j + QK4_1/2] << 4));

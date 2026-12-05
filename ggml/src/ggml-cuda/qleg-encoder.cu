@@ -7,7 +7,8 @@
 // base family file: Q8_0, Q6_0, Q5_0, Q4_0, Q5_1, Q4_1 (kernels + drivers here) plus
 // the shared helpers (qleg-encoder.cuh) used by qk-encoder.cu and iq-encoder.cu.
 // Family entry ggml_cuda_quantize_qleg(), routed from kt-encoder.cu like Joel's KS entry.
-// Q8_0 uses its own fudge factor, ignores imatrix; Q6_0 OLS kept (make_qx+fudge).
+// All plain encoders replay the CPU weighted-OLS refs in one thread per block;
+// Q8_0 uses its own fudge factor and ignores imatrix.
 
 #include "qleg-encoder.cuh"
 
@@ -24,44 +25,6 @@
 
 
 // --- kernels ---
-
-// Warp helpers shared by the plain kernels (all lanes must call uniformly).
-
-// Argmax |x|, lowest index wins ties (matches ref scan; fixes sign of d).
-static __device__ __forceinline__ float warp_argmax_first_device(float xi, int lane) {
-    float   bval = fabsf(xi);
-    int32_t bidx = lane;
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        const float   oval = __shfl_xor_sync(0xffffffffu, bval, m);
-        const int32_t oidx = __shfl_xor_sync(0xffffffffu, bidx, m);
-        if (oval > bval || (oval == bval && oidx < bidx)) {
-            bval = oval;
-            bidx = oidx;
-        }
-    }
-    return __shfl_sync(0xffffffffu, xi, bidx);
-}
-
-// Min/max values (order-independent); used by the x1 plain kernels.
-static __device__ __forceinline__ void warp_minmax_device(float xi, float & bmin, float & bmax) {
-    bmin = xi;
-    bmax = xi;
-#pragma unroll
-    for (int m = 16; m > 0; m >>= 1) {
-        bmin = fminf(bmin, __shfl_xor_sync(0xffffffffu, bmin, m));
-        bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, m));
-    }
-}
-
-// Nibble pack: lane j<16 writes byte j from pair j+16.
-static __device__ __forceinline__ void pack_nibbles_shfl_device(uint32_t q, uint8_t * qs, int lane) {
-    const uint32_t my   = q & 0xF;
-    const uint32_t pair = __shfl_xor_sync(0xffffffffu, my, 16);
-    if (lane < 16) {
-        qs[lane] = (uint8_t)(my | (pair << 4));
-    }
-}
 
 // 5th-bit qh bitmap + nibble pack for one-thread-per-block Q5 kernels
 // (L in [0,31]).
@@ -80,163 +43,280 @@ static __device__ void pack_q5_qh_device(const uint8_t * L, uint8_t * qs, uint8_
     qh[3] = (uint8_t)(bits >> 24);
 }
 
-// 5th-bit qh bitmap, little-endian uint32 (Q5_0/Q5_1 warp kernels; all lanes
-// must call uniformly).
-static __device__ __forceinline__ void pack_qh_ballot_device(uint32_t q, uint8_t * qh, int lane) {
-    const uint32_t bits = __ballot_sync(0xffffffffu, (q >> 4) & 1);
-    if (lane == 0) {
-        qh[0] = (uint8_t)(bits >>  0);
-        qh[1] = (uint8_t)(bits >>  8);
-        qh[2] = (uint8_t)(bits >> 16);
-        qh[3] = (uint8_t)(bits >> 24);
-    }
-}
+// Plain kernels: one thread per quant block, so the weighted-OLS accumulators
+// follow the exact CPU summation order. Fudge scales the stored d only; the
+// codes (and Q4_1/Q5_1 m) are computed from the un-fudged scale.
 
+// --- Q8_0 (quantize_row_q8_0_ref: w = v*v, roundf codes) ---
 static __global__ void quantize_q8_0_kernel(
         const float * __restrict__ x, void * __restrict__ vy, const int64_t nblocks, const float fudge) {
-    const int32_t lane = threadIdx.x; // 0 .. 31 == QK8_0
-
-    // grid-stride over quant blocks (nblocks can exceed UINT_MAX on big models)
-    for (int64_t ib = blockIdx.x; ib < nblocks; ib += gridDim.x) {
-        const float xi = x[ib*QK8_0 + lane];
-
-        // exact, order-independent max reduction (max is associative/exact)
-        float amax = fabsf(xi);
-#pragma unroll
-        for (int m = 16; m > 0; m >>= 1) {
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-        }
-
-        // __fdiv_rn for exact rounding under -use_fast_math; 1-ulp flips roundf() on k+0.5 ties.
-        const float d  = __fdiv_rn(amax, 127.0f);
-        const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
-
-        block_q8_0 * y = (block_q8_0 *)vy;
-        y[ib].qs[lane] = (int8_t)roundf(xi*id);
-
-        if (lane == 0) {
-            // Raw-bit copy (ushort assignment would corrupt bits, e.g. 0x29f2->0x713e).
-            // Bit-twiddle (not hardware RN) so NaN payloads match ggml_compute_fp32_to_fp16.
-            // Fudge scales the stored scale only, like the CPU ref; codes use the un-fudged d.
-            y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d)));
-        }
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
     }
+    const float * xb = x + ib*QK8_0;
+
+    // MAX() scan from the ref (NaN-propagating, unlike fmaxf).
+    float amax = 0.0f;
+    for (int j = 0; j < QK8_0; ++j) {
+        const float av = fabsf(xb[j]);
+        amax = amax > av ? amax : av;
+    }
+
+    // __fdiv_rn for exact rounding under -use_fast_math; 1-ulp flips roundf() on k+0.5 ties.
+    const float d  = __fdiv_rn(amax, 127.0f);
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
+
+    block_q8_0 * y = (block_q8_0 *)vy;
+
+    // CPU order: j ascending, each w*q*v / w*q*q term rounded separately.
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK8_0; ++j) {
+        const float v = xb[j];
+        const float q = roundf(__fmul_rn(v, id));
+        const float w = __fmul_rn(v, v);
+        sumqx = __fadd_rn(sumqx, __fmul_rn(__fmul_rn(w, q), v));
+        sumq2 = __fadd_rn(sumq2, __fmul_rn(__fmul_rn(w, q), q));
+        y[ib].qs[j] = (int8_t)q;
+    }
+
+    // Raw-bit copy (ushort assignment would corrupt bits, e.g. 0x29f2->0x713e).
+    // Bit-twiddle (not hardware RN) so NaN payloads match ggml_compute_fp32_to_fp16.
+    // CPU evaluates fudge*sumqx/sumq2 as (fudge*sumqx)/sumq2.
+    y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+            ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)
+            : __fmul_rn(fudge, d)));
 }
 
+// --- Q4_0 (quantize_row_q4_0_ref: w = v*v, MAX(15, ...) truncation) ---
 static __global__ void quantize_q4_0_kernel(
         const float * __restrict__ x, void * __restrict__ vy, const int64_t nblocks, const float fudge) {
-    const int32_t lane = threadIdx.x; // 0 .. 31 == QK4_0
-
-    for (int64_t ib = blockIdx.x; ib < nblocks; ib += gridDim.x) {
-        const float xi = x[ib*QK4_0 + lane];
-
-        const float max = warp_argmax_first_device(xi, lane);
-        // __fdiv_rn for 1/d (max/-8 exact pow2); CPU applies fudge to the stored scale only.
-        const float d  = __fdiv_rn(max, -8.0f);
-        const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
-
-        // Truncation toward zero + clamp; __fmul_rn avoids FMA (1-ulp flips truncation).
-        const float   t = __fmul_rn(xi, id);
-        const int32_t v = (int32_t)(t + 8.5f);
-        const int32_t q = v > 15 ? 15 : v;
-
-        block_q4_0 * y = (block_q4_0 *)vy;
-        if (lane == 0) {
-            y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d))); // raw bits, see Q8_0 kernel
-        }
-
-        pack_nibbles_shfl_device((uint32_t)q, y[ib].qs, lane);
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
     }
+    const float * xb = x + ib*QK4_0;
+
+    // Argmax |x|, first occurrence wins |x| ties (fixes the sign of d).
+    float amax = 0.0f, max = 0.0f;
+    for (int j = 0; j < QK4_0; ++j) {
+        const float v = xb[j];
+        const float av = fabsf(v);
+        if (amax < av) {
+            amax = av;
+            max  = v;
+        }
+    }
+
+    const float d  = __fdiv_rn(max, -8.0f);
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
+
+    uint8_t L[QK4_0];
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK4_0/2; ++j) {
+        const float v0 = xb[j];
+        const float v1 = xb[j + QK4_0/2];
+
+        // MIN(15, (int8_t)(x*id + 8.5f)): truncation toward zero, then clamp.
+        const int t0 = (int)__fadd_rn(__fmul_rn(v0, id), 8.5f);
+        const int t1 = (int)__fadd_rn(__fmul_rn(v1, id), 8.5f);
+        const int xi0 = t0 > 15 ? 15 : t0;
+        const int xi1 = t1 > 15 ? 15 : t1;
+
+        const float q0 = (float)(xi0 - 8);
+        const float q1 = (float)(xi1 - 8);
+        const float w0 = __fmul_rn(v0, v0);
+        const float w1 = __fmul_rn(v1, v1);
+        // CPU groups each pair: sum += w0*q0*v0 + w1*q1*v1.
+        const float p0 = __fmul_rn(__fmul_rn(w0, q0), v0);
+        const float p1 = __fmul_rn(__fmul_rn(w1, q1), v1);
+        sumqx = __fadd_rn(sumqx, __fadd_rn(p0, p1));
+        const float r0 = __fmul_rn(__fmul_rn(w0, q0), q0);
+        const float r1 = __fmul_rn(__fmul_rn(w1, q1), q1);
+        sumq2 = __fadd_rn(sumq2, __fadd_rn(r0, r1));
+
+        L[j]           = (uint8_t)xi0;
+        L[j + QK4_0/2] = (uint8_t)xi1;
+    }
+
+    block_q4_0 * y = (block_q4_0 *)vy;
+    pack_q4_nibbles_device(L, y[ib].qs);
+    y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+            ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)   // raw bits, see Q8_0 kernel
+            : __fmul_rn(fudge, d)));
 }
 
-// --- Q5_0 (quantize_row_q5_0_ref) ---
-
+// --- Q5_0 (quantize_row_q5_0_ref: w = v*v, MAX(31, ...) truncation) ---
 static __global__ void quantize_q5_0_kernel(
         const float * __restrict__ x, void * __restrict__ vy, const int64_t nblocks, const float fudge) {
-    const int32_t lane = threadIdx.x; // 0 .. 31 == QK5_0
-
-    for (int64_t ib = blockIdx.x; ib < nblocks; ib += gridDim.x) {
-        const float xi = x[ib*QK5_0 + lane];
-        const float max = warp_argmax_first_device(xi, lane);
-        // __fdiv_rn for 1/d (max/-16 exact pow2); CPU applies fudge to the stored scale only.
-        const float d  = __fdiv_rn(max, -16.0f);
-        const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
-
-        // Truncation + clamp; __fmul_rn avoids FMA (matches CPU roundings).
-        const float   t = __fmul_rn(xi, id);
-        const int32_t v = (int32_t)(t + 16.5f);
-        const int32_t q = v > 31 ? 31 : v;
-
-        block_q5_0 * y = (block_q5_0 *)vy;
-        if (lane == 0) {
-            y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d))); // raw bits, see Q8_0 kernel
-        }
-
-        pack_nibbles_shfl_device((uint32_t)q, y[ib].qs, lane);
-        pack_qh_ballot_device((uint32_t)q, y[ib].qh, lane);
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
     }
+    const float * xb = x + ib*QK5_0;
+
+    // Argmax |x|, first occurrence wins |x| ties (fixes the sign of d).
+    float amax = 0.0f, max = 0.0f;
+    for (int j = 0; j < QK5_0; ++j) {
+        const float v = xb[j];
+        const float av = fabsf(v);
+        if (amax < av) {
+            amax = av;
+            max  = v;
+        }
+    }
+
+    const float d  = __fdiv_rn(max, -16.0f);
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
+
+    uint8_t L[QK5_0];
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK5_0/2; ++j) {
+        const float v0 = xb[j];
+        const float v1 = xb[j + QK5_0/2];
+
+        // MIN(31, (int8_t)(x*id + 16.5f)): truncation toward zero, then clamp.
+        const int t0 = (int)__fadd_rn(__fmul_rn(v0, id), 16.5f);
+        const int t1 = (int)__fadd_rn(__fmul_rn(v1, id), 16.5f);
+        const int xi0 = t0 > 31 ? 31 : t0;
+        const int xi1 = t1 > 31 ? 31 : t1;
+
+        const float q0 = (float)(xi0 - 16);
+        const float q1 = (float)(xi1 - 16);
+        const float w0 = __fmul_rn(v0, v0);
+        const float w1 = __fmul_rn(v1, v1);
+        const float p0 = __fmul_rn(__fmul_rn(w0, q0), v0);
+        const float p1 = __fmul_rn(__fmul_rn(w1, q1), v1);
+        sumqx = __fadd_rn(sumqx, __fadd_rn(p0, p1));
+        const float r0 = __fmul_rn(__fmul_rn(w0, q0), q0);
+        const float r1 = __fmul_rn(__fmul_rn(w1, q1), q1);
+        sumq2 = __fadd_rn(sumq2, __fadd_rn(r0, r1));
+
+        L[j]           = (uint8_t)xi0;
+        L[j + QK5_0/2] = (uint8_t)xi1;
+    }
+
+    block_q5_0 * y = (block_q5_0 *)vy;
+    pack_q5_qh_device(L, y[ib].qs, y[ib].qh);
+    y[ib].d = __ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+            ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)   // raw bits, see Q8_0 kernel
+            : __fmul_rn(fudge, d)));
 }
 
-// --- Q5_1 (quantize_row_q5_1_ref, no clamp) ---
-
+// --- Q5_1 (quantize_row_q5_1_ref: w = v*v, no clamp) ---
 static __global__ void quantize_q5_1_kernel(
         const float * __restrict__ x, void * __restrict__ vy, const int64_t nblocks, const float fudge) {
-    const int32_t lane = threadIdx.x; // 0 .. 31 == QK5_1
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
+    }
+    const float * xb = x + ib*QK5_1;
 
-    for (int64_t ib = blockIdx.x; ib < nblocks; ib += gridDim.x) {
-        const float xi = x[ib*QK5_1 + lane];
+    float min = FLT_MAX, max = -FLT_MAX;
+    for (int j = 0; j < QK5_1; ++j) {
+        const float v = xb[j];
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }
 
-        float bmin, bmax;
-        warp_minmax_device(xi, bmin, bmax);
+    const float d  = __fdiv_rn(__fsub_rn(max, min), 31.0f);
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
 
-        const float d  = __fdiv_rn(bmax - bmin, 31.0f);
-        const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
+    uint8_t L[QK5_1];
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK5_1/2; ++j) {
+        const float v0 = xb[j];
+        const float v1 = xb[j + QK5_1/2];
+        const float vm0 = __fsub_rn(v0, min);
+        const float vm1 = __fsub_rn(v1, min);
 
         // (x-min)*id + 0.5f truncation toward zero, no clamp (matches ref).
-        const float t = __fmul_rn(__fsub_rn(xi, bmin), id);
-        const uint32_t q = (uint32_t)(int32_t)(t + 0.5f);
+        const int t0 = (int)__fadd_rn(__fmul_rn(vm0, id), 0.5f);
+        const int t1 = (int)__fadd_rn(__fmul_rn(vm1, id), 0.5f);
+        const uint32_t xi0 = (uint32_t)t0;
+        const uint32_t xi1 = (uint32_t)t1;
 
-        block_q5_1 * y = (block_q5_1 *)vy;
-        if (lane == 0) {
-            // Raw bits via twiddle (see Q8_0 kernel) so NaN payloads match CPU.
-            // Fudge scales the stored d only; m and the codes stay unchanged.
-            y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d))),
-                                      __ushort_as_half(fp32_to_fp16_ggml(bmin)));
-        }
-        pack_nibbles_shfl_device(q, y[ib].qs, lane);
-        pack_qh_ballot_device(q, y[ib].qh, lane);
+        const float q0 = (float)xi0;
+        const float q1 = (float)xi1;
+        const float w0 = __fmul_rn(v0, v0);
+        const float w1 = __fmul_rn(v1, v1);
+        const float p0 = __fmul_rn(__fmul_rn(w0, q0), vm0);
+        const float p1 = __fmul_rn(__fmul_rn(w1, q1), vm1);
+        sumqx = __fadd_rn(sumqx, __fadd_rn(p0, p1));
+        const float r0 = __fmul_rn(__fmul_rn(w0, q0), q0);
+        const float r1 = __fmul_rn(__fmul_rn(w1, q1), q1);
+        sumq2 = __fadd_rn(sumq2, __fadd_rn(r0, r1));
+
+        L[j]           = (uint8_t)xi0;
+        L[j + QK5_1/2] = (uint8_t)xi1;
     }
+
+    block_q5_1 * y = (block_q5_1 *)vy;
+    // Raw bits via twiddle (see Q8_0 kernel) so NaN payloads match CPU.
+    // Fudge scales the stored d only; m and the codes stay unchanged.
+    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+                    ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)
+                    : __fmul_rn(fudge, d))),
+                              __ushort_as_half(fp32_to_fp16_ggml(min)));
+    pack_q5_qh_device(L, y[ib].qs, y[ib].qh);
 }
 
-// --- Q4_1 (quantize_row_q4_1_ref, MIN(15)) ---
-
+// --- Q4_1 (quantize_row_q4_1_ref: w = v*v, MIN(15)) ---
 static __global__ void quantize_q4_1_kernel(
         const float * __restrict__ x, void * __restrict__ vy, const int64_t nblocks, const float fudge) {
-    const int32_t lane = threadIdx.x; // 0 .. 31 == QK4_1
+    const int64_t ib = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
+    if (ib >= nblocks) {
+        return;
+    }
+    const float * xb = x + ib*QK4_1;
 
-    for (int64_t ib = blockIdx.x; ib < nblocks; ib += gridDim.x) {
-        const float xi = x[ib*QK4_1 + lane];
+    float min = FLT_MAX, max = -FLT_MAX;
+    for (int j = 0; j < QK4_1; ++j) {
+        const float v = xb[j];
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }
 
-        float bmin, bmax;
-        warp_minmax_device(xi, bmin, bmax);
+    const float d  = __fdiv_rn(__fsub_rn(max, min), 15.0f);
+    const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
 
-        const float d  = __fdiv_rn(bmax - bmin, 15.0f);
-        const float id = d ? __fdiv_rn(1.0f, d) : 0.0f;
+    uint8_t L[QK4_1];
+    float sumqx = 0.0f, sumq2 = 0.0f;
+    for (int j = 0; j < QK4_1/2; ++j) {
+        const float v0 = xb[j];
+        const float v1 = xb[j + QK4_1/2];
+        const float vm0 = __fsub_rn(v0, min);
+        const float vm1 = __fsub_rn(v1, min);
 
         // MIN(15, (int8_t)((x-min)*id + 0.5f)) truncation toward zero.
-        const float t = __fmul_rn(__fsub_rn(xi, bmin), id);
-        const int32_t v = (int32_t)(t + 0.5f);
-        const uint32_t q = (uint32_t)(v > 15 ? 15 : v);
+        const int t0 = (int)__fadd_rn(__fmul_rn(vm0, id), 0.5f);
+        const int t1 = (int)__fadd_rn(__fmul_rn(vm1, id), 0.5f);
+        const uint32_t xi0 = (uint32_t)(t0 > 15 ? 15 : t0);
+        const uint32_t xi1 = (uint32_t)(t1 > 15 ? 15 : t1);
 
-        block_q4_1 * y = (block_q4_1 *)vy;
-        if (lane == 0) {
-            // Raw bits via twiddle (see Q8_0 kernel) so NaN payloads match CPU.
-            // Fudge scales the stored d only; m and the codes stay unchanged.
-            y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(__fmul_rn(fudge, d))),
-                                      __ushort_as_half(fp32_to_fp16_ggml(bmin)));
-        }
-        pack_nibbles_shfl_device(q, y[ib].qs, lane);
+        const float q0 = (float)xi0;
+        const float q1 = (float)xi1;
+        const float w0 = __fmul_rn(v0, v0);
+        const float w1 = __fmul_rn(v1, v1);
+        const float p0 = __fmul_rn(__fmul_rn(w0, q0), vm0);
+        const float p1 = __fmul_rn(__fmul_rn(w1, q1), vm1);
+        sumqx = __fadd_rn(sumqx, __fadd_rn(p0, p1));
+        const float r0 = __fmul_rn(__fmul_rn(w0, q0), q0);
+        const float r1 = __fmul_rn(__fmul_rn(w1, q1), q1);
+        sumq2 = __fadd_rn(sumq2, __fadd_rn(r0, r1));
+
+        L[j]           = (uint8_t)xi0;
+        L[j + QK4_1/2] = (uint8_t)xi1;
     }
+
+    block_q4_1 * y = (block_q4_1 *)vy;
+    // Raw bits via twiddle (see Q8_0 kernel) so NaN payloads match CPU.
+    // Fudge scales the stored d only; m and the codes stay unchanged.
+    y[ib].dm = __halves2half2(__ushort_as_half(fp32_to_fp16_ggml(sumq2 > 0.0f
+                    ? __fdiv_rn(__fmul_rn(fudge, sumqx), sumq2)
+                    : __fmul_rn(fudge, d))),
+                              __ushort_as_half(fp32_to_fp16_ggml(min)));
+    pack_q4_nibbles_device(L, y[ib].qs);
 }
 
 // --- Removable Q4_0 imatrix kernel (one thread/block; base keeps chunk indexing exact) ---
@@ -416,9 +496,10 @@ static __global__ void quantize_q6_0_ols_kernel(
     pack_q6_0_device(L, y, ib);
 }
 
-// Shared chunked driver for warp-per-block plain kernels (block_size = 0
-// selects one warp per quant block) and one-thread-per-block OLS/codebook
-// kernels (block_size = 256). ~128 MiB F32 chunks bound VRAM use.
+// Shared chunked driver. block_size > 0 launches one thread per quant block
+// (all current legacy encoders use 256); block_size = 0 keeps the legacy
+// warp-per-block launch shape (qk threads, grid-stride kernels).
+// ~128 MiB F32 chunks bound VRAM use.
 size_t ggml_cuda_quantize_generic(const float * src, void * dst, int64_t nrows, int64_t n_per_row,
         int64_t qk, size_t blk_size, quantize_kernel_t kernel, const char * name, float fudge, int block_size) {
     GGML_ASSERT(nrows > 0);
@@ -436,7 +517,7 @@ size_t ggml_cuda_quantize_generic(const float * src, void * dst, int64_t nrows, 
     // Chunked ~128 MiB F32 input so large tensors avoid huge VRAM allocs.
     const int64_t chunk_blocks = std::max<int64_t>(1, (128ll << 20)/(qk*(int64_t)sizeof(float)));
     // one warp per quant block (block_size 0, grid-stride loop in kernel)
-    // or 256-thread one-block-per-thread
+    // or one thread per quant block (block_size > 0)
     const unsigned int launch_bs = block_size ? (unsigned)block_size : (unsigned)qk;
     const bool warp_path = !block_size;
     auto launch = [&](float * dx, uint8_t * dy, int64_t base, int64_t nblocks, cudaStream_t st) {
@@ -531,7 +612,7 @@ size_t ggml_cuda_quantize_imatrix_generic(const float * src, void * dst, int64_t
 static size_t ggml_cuda_quantize_q8_0(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q8_0);
     return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row,
-            QK8_0, sizeof(block_q8_0), quantize_q8_0_kernel, "q8_0", fudge, 0);
+            QK8_0, sizeof(block_q8_0), quantize_q8_0_kernel, "q8_0", fudge, 256);
 }
 
 
@@ -539,21 +620,21 @@ static size_t ggml_cuda_quantize_q8_0(const float * src, void * dst, int64_t nro
 static size_t ggml_cuda_quantize_q5_0(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_0);
     return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row,
-            QK5_0, sizeof(block_q5_0), quantize_q5_0_kernel, "q5_0", fudge, 0);
+            QK5_0, sizeof(block_q5_0), quantize_q5_0_kernel, "q5_0", fudge, 256);
 }
 
 // --- Removable Q4_0 section (delete kernel+helpers+cases to drop) ---
 static size_t ggml_cuda_quantize_q4_0(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_0);
     return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row,
-            QK4_0, sizeof(block_q4_0), quantize_q4_0_kernel, "q4_0", fudge, 0);
+            QK4_0, sizeof(block_q4_0), quantize_q4_0_kernel, "q4_0", fudge, 256);
 }
 
 // --- Q4_1 (quantize_row_q4_1_ref) ---
 static size_t ggml_cuda_quantize_q4_1(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q4_1);
     return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row,
-            QK4_1, sizeof(block_q4_1), quantize_q4_1_kernel, "q4_1", fudge, 0);
+            QK4_1, sizeof(block_q4_1), quantize_q4_1_kernel, "q4_1", fudge, 256);
 }
 
 // --- Removable Q4_0 imatrix (reuses row imatrix like CPU) ---
@@ -581,7 +662,7 @@ static size_t ggml_cuda_quantize_q6_0_imatrix(const float * src, void * dst, int
 static size_t ggml_cuda_quantize_q5_1(const float * src, void * dst, int64_t nrows, int64_t n_per_row) {
     const float fudge = ggml_get_quantize_fudge_factor(GGML_TYPE_Q5_1);
     return ggml_cuda_quantize_generic(src, dst, nrows, n_per_row,
-            QK5_1, sizeof(block_q5_1), quantize_q5_1_kernel, "q5_1", fudge, 0);
+            QK5_1, sizeof(block_q5_1), quantize_q5_1_kernel, "q5_1", fudge, 256);
 }
 
 // --- Q5_1 imatrix via make_qkx3 ---
