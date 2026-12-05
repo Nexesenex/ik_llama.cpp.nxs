@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <stdexcept>
 
 #if defined(GGML_USE_HIPBLAS)
@@ -1092,7 +1093,7 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_graph * cur_graph = nullptr;
 
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    std::map<std::pair<uintptr_t, int>, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
 
 #endif
 

@@ -6038,12 +6038,8 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
 #ifdef USE_CUDA_GRAPH
 
-static inline const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
-}
-
-static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & ctx, const void * key) {
-    auto & graph = ctx.cuda_graphs[key];
+static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+    auto & graph = ctx.cuda_graphs[{uintptr_t(cgraph->nodes[0]), cgraph->n_nodes}];
     if (!graph) {
         graph = std::make_unique<ggml_cuda_graph>();
     }
@@ -6212,15 +6208,31 @@ static bool is_cuda_graph_update_required(ggml_cuda_graph * graph, ggml_cgraph *
         graph->ggml_graph_properties.resize(cgraph->n_nodes);
     }
 
+    const bool has_copy_mask = graph->indirect_copy.size() == size_t(cgraph->n_nodes);
     // Loop over nodes in GGML graph to determine if CUDA graph update is required
     // and store properties to allow this comparison for the next token
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_graph_node_properties new_props;
         set_ggml_graph_node_properties(cgraph->nodes[i], &new_props);
-        if (memcmp(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props)) != 0) {
-            cuda_graph_update_required = true;
-            memcpy(&graph->ggml_graph_properties[i], &new_props, sizeof(new_props));
+        auto & old = graph->ggml_graph_properties[i];
+        if (memcmp(&old, &new_props, sizeof(old)) == 0) continue;
+        bool changed = true;
+        if (!cuda_graph_update_required && has_copy_mask) {
+            auto * node = cgraph->nodes[i];
+            const bool copy = node->op == GGML_OP_CPY && graph->indirect_copy[i] && i > 0 &&
+                    cgraph->nodes[i-1]->op == GGML_OP_VIEW && node->src[1] == cgraph->nodes[i-1];
+            const bool view = node->op == GGML_OP_VIEW && i+1 < cgraph->n_nodes && graph->indirect_copy[i+1] &&
+                    cgraph->nodes[i+1]->op == GGML_OP_CPY && cgraph->nodes[i+1]->src[1] == node;
+            if (copy || view) {
+                old.node_address = new_props.node_address;
+                old.view_offs = new_props.view_offs;
+                if (copy) old.src_address[1] = new_props.src_address[1];
+                if (view) memcpy(old.op_params, new_props.op_params, sizeof(node->view_offs));
+                changed = memcmp(&old, &new_props, sizeof(old)) != 0;
+            }
         }
+        cuda_graph_update_required |= changed;
+        memcpy(&old, &new_props, sizeof(old));
     }
 
     graph->uid = cgraph->uid;
@@ -6316,7 +6328,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
     [[maybe_unused]] const bool integrated = false; //ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
 #ifdef USE_CUDA_GRAPH
-    auto graph = use_cuda_graph ? ggml_cuda_get_graph(*cuda_ctx, ggml_cuda_graph_get_key(cgraph)) : nullptr;
+    auto graph = use_cuda_graph ? cuda_ctx->cur_graph : nullptr;
 #endif
 
 #if IK_PRINT_TIMING
@@ -6327,6 +6339,9 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
 
+#ifdef USE_CUDA_GRAPH
+            if (use_cuda_graph) graph->indirect_copy.assign(cgraph->n_nodes, false);
+#endif
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 
@@ -6335,7 +6350,16 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                 if (!use_cuda_graph) {
                     g_cuda_nodes_executed = true;
                 }
+#ifdef USE_CUDA_GRAPH
+                const int first = i;
+                const int copy_index = use_cuda_graph ? graph->graph_cpynode_index : -1;
+#endif
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node, cgraph, i);
+#ifdef USE_CUDA_GRAPH
+                if (use_cuda_graph && node->op == GGML_OP_CPY && graph->graph_cpynode_index > copy_index) {
+                    for (int j = first; j <= i; ++j) graph->indirect_copy[j] = cgraph->nodes[j]->op == GGML_OP_CPY;
+                }
+#endif
                 if (!ok) {
                     GGML_CUDA_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -6452,8 +6476,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 
     ggml_cuda_graph * graph = nullptr;
     if (use_cuda_graph) {
-        auto graph_key = ggml_cuda_graph_get_key(cgraph);
-        graph = ggml_cuda_get_graph(*cuda_ctx, graph_key);
+        graph = ggml_cuda_get_graph(*cuda_ctx, cgraph);
     }
     cuda_ctx->cur_graph = graph;
 
