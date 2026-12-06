@@ -1556,6 +1556,68 @@ static void fill_q6_0_boundary(float * dst, int64_t n, std::mt19937 & rng) {
     }
 }
 
+// Q6_1 boundary blocks: asymmetric min/max, unsigned 6-bit levels/2-bit qh,
+// and fp16 d/m rounding.  The shared q6-boundary fill above is Q6_0-shaped and
+// never exercises a nonzero m.
+static void fill_q6_1_boundary(float * dst, int64_t n, std::mt19937 & rng) {
+    const int64_t nb = n/QK6_1;
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        float * xb = dst + ib*QK6_1;
+        switch (ib % 13) {
+            case 0: // codes 0..30 + 63 (d = 1, m = -16)
+                xb[0] = -16.0f;
+                xb[QK6_1 - 1] = 47.0f;
+                for (int j = 1; j < QK6_1 - 1; ++j) xb[j] = -16.0f + (float)j;
+                break;
+            case 1: // codes 31..60 + 0/63
+                xb[0] = -16.0f;
+                xb[QK6_1 - 1] = 47.0f;
+                for (int j = 1; j < QK6_1 - 1; ++j) xb[j] = -16.0f + 30.0f + (float)j;
+                break;
+            case 2: // codes 61..62 + 0/63
+                xb[0] = -16.0f;
+                xb[QK6_1 - 1] = 47.0f;
+                for (int j = 1; j < QK6_1 - 1; ++j) xb[j] = -16.0f + ((j & 1) ? 61.0f : 62.0f);
+                break;
+            case 3: // positive-only, codes spread over 0..63
+                for (int j = 0; j < QK6_1; ++j) xb[j] = (float)j;
+                break;
+            case 4: // negative-only, codes spread over 0..63
+                for (int j = 0; j < QK6_1; ++j) xb[j] = (float)j - 63.0f;
+                break;
+            case 5: // non-integer min: m carries the fractional part
+                for (int j = 0; j < QK6_1; ++j) xb[j] = (float)j + 0.25f;
+                break;
+            case 6: // large min: m is not exactly representable in fp16
+                for (int j = 0; j < QK6_1; ++j) xb[j] = 1000.3f + (float)j;
+                break;
+            case 7: // fp16-subnormal d
+                for (int j = 0; j < QK6_1; ++j) xb[j] = 1.0f + 1.0e-4f*(float)j;
+                break;
+            case 8: // x0 + 0.5 exactly on an integer from below
+                xb[0] = -16.0f;
+                for (int j = 1; j < QK6_1; ++j) xb[j] = -16.0f + (float)j - 0.5f;
+                xb[QK6_1 - 1] = 47.0f;
+                break;
+            case 9: // x0 + 0.5 exactly on an integer from above
+                xb[0] = -16.0f;
+                for (int j = 1; j < QK6_1; ++j) xb[j] = -16.0f + (float)j + 0.5f;
+                xb[QK6_1 - 1] = 47.0f;
+                break;
+            case 10: // one positive outlier, every qh 2-bit field still used
+                for (int j = 0; j < QK6_1; ++j) xb[j] = (j & 1) ? -63.0f : 0.0f;
+                xb[rng() % QK6_1] = 63.0f;
+                break;
+            case 11: // exact zero range: d == 0 fallback, nonzero m
+                for (int j = 0; j < QK6_1; ++j) xb[j] = 1.0f;
+                break;
+            default: // large symmetric magnitudes (m stays inside fp16 range)
+                for (int j = 0; j < QK6_1; ++j) xb[j] = (j & 1) ? 1.0e4f : -1.0e4f;
+                break;
+        }
+    }
+}
+
 // Synthetic imatrix: ~5 decades, every 11th column zero (w==0 path).
 static void fill_imatrix(float * dst, int64_t n_per_row, std::mt19937 & rng) {
     std::uniform_real_distribution<float> dist(-2.5f, 2.5f);
@@ -2045,6 +2107,9 @@ int main(int argc, char ** argv) {
                     if (!fill_skipped("edge-cases"))    push_one("edge-cases",    std::min<int64_t>(nrows, 1024), n_per_row, fill_edge_cases, dev, spec);
                     if (!fill_skipped("q5-boundary"))  push_one("q5-boundary",  std::min<int64_t>(nrows, 1024), n_per_row, fill_q5_0_boundary, dev, spec);
                     if (!fill_skipped("q6-boundary"))  push_one("q6-boundary",  std::min<int64_t>(nrows, 1024), n_per_row, fill_q6_0_boundary, dev, spec);
+                    if (!fill_skipped("q6_1-boundary") && spec.type == GGML_TYPE_Q6_1) {
+                        push_one("q6_1-boundary", std::min<int64_t>(nrows, 1024), n_per_row, fill_q6_1_boundary, dev, spec);
+                    }
                 }
             }
         }
