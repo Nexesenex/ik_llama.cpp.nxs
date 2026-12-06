@@ -2363,12 +2363,28 @@ static bool fattn_mma_can_copy_rows(const ggml_tensor * kv) {
     return row_bytes % 16 ? kv->nb[1] == row_bytes : kv->nb[1] % 16 == 0;
 }
 
-// KV cache types that the new MMA decode path can stage and expand without a global conversion to f16.
-static inline bool fattn_mma_new_stageable(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 ||
-           type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q5_0 ||
-           type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_1 ||
-           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_BF16;
+// K is more sensitive to quantization than V, so only stage pairs where K does
+// not have fewer bits per weight than V. Q4_0 and IQ4_NL have equal BPW.
+// Keep the ranking in sync with fattn-mma-f16.cu.
+static inline int fattn_mma_new_bpw_rank(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_BF16:   return 9;
+        case GGML_TYPE_Q8_0:   return 8;
+        case GGML_TYPE_Q6_1:   return 7;
+        case GGML_TYPE_Q6_0:   return 6;
+        case GGML_TYPE_Q5_1:   return 5;
+        case GGML_TYPE_Q5_0:   return 4;
+        case GGML_TYPE_Q4_1:   return 3;
+        case GGML_TYPE_Q4_0:   return 2;
+        case GGML_TYPE_IQ4_NL: return 2;
+        default:               return -1;
+    }
+}
+
+static inline bool fattn_mma_new_kv_pair_supported(const ggml_type type_K, const ggml_type type_V) {
+    const int rank_K = fattn_mma_new_bpw_rank(type_K);
+    const int rank_V = fattn_mma_new_bpw_rank(type_V);
+    return rank_K >= 0 && rank_V >= 0 && rank_K >= rank_V;
 }
 
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_sparse, bool is_mla>
@@ -2380,6 +2396,7 @@ static void ggml_cuda_flash_attn_ext_mma_new_staged_case(
             case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
             case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return;
             case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q6_0>(ctx, dst); return;
+            case GGML_TYPE_Q6_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q6_1>(ctx, dst); return;
             case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(ctx, dst); return;
             case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst); return;
             case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst); return;
@@ -2394,89 +2411,75 @@ static void ggml_cuda_flash_attn_ext_mma_new_staged_case(
                     case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst); return;
                     case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0>(ctx, dst); return;
+                    case GGML_TYPE_Q6_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q6_1>(ctx, dst); return;
                     case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q8_0, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_Q4_0:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst); return;
-                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q6_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1>(ctx, dst); return;
-                    case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_0, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_Q6_0:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q4_0>(ctx, dst); return;
                     case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q6_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q5_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_0, GGML_TYPE_BF16>(ctx, dst); return;
+                    default: break;
+                }
+                break;
+            case GGML_TYPE_Q6_1:
+                switch (type_V) {
+                    case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q4_0>(ctx, dst); return;
+                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q6_0>(ctx, dst); return;
+                    case GGML_TYPE_Q6_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q6_1>(ctx, dst); return;
+                    case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q5_0>(ctx, dst); return;
+                    case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q5_1>(ctx, dst); return;
+                    case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_Q4_1>(ctx, dst); return;
+                    case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q6_1, GGML_TYPE_IQ4_NL>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_Q5_0:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0>(ctx, dst); return;
-                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q6_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_0, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_Q5_1:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0>(ctx, dst); return;
-                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q6_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q5_1, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_Q4_1:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0>(ctx, dst); return;
-                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q6_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_Q4_1, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
             case GGML_TYPE_IQ4_NL:
                 switch (type_V) {
-                    case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0>(ctx, dst); return;
-                    case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q6_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0>(ctx, dst); return;
-                    case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_1>(ctx, dst); return;
-                    case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_1>(ctx, dst); return;
                     case GGML_TYPE_IQ4_NL: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                    case GGML_TYPE_BF16: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_IQ4_NL, GGML_TYPE_BF16>(ctx, dst); return;
                     default: break;
                 }
                 break;
@@ -2485,6 +2488,7 @@ static void ggml_cuda_flash_attn_ext_mma_new_staged_case(
                     case GGML_TYPE_Q8_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q8_0>(ctx, dst); return;
                     case GGML_TYPE_Q4_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q4_0>(ctx, dst); return;
                     case GGML_TYPE_Q6_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q6_0>(ctx, dst); return;
+                    case GGML_TYPE_Q6_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q6_1>(ctx, dst); return;
                     case GGML_TYPE_Q5_0: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q5_0>(ctx, dst); return;
                     case GGML_TYPE_Q5_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q5_1>(ctx, dst); return;
                     case GGML_TYPE_Q4_1: launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, false, GGML_TYPE_BF16, GGML_TYPE_Q4_1>(ctx, dst); return;
@@ -2502,9 +2506,9 @@ static void ggml_cuda_flash_attn_ext_mma_new_staged_case(
 static bool fattn_mma_inplace_ok(const ggml_tensor * dst, bool is_mla) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-    return ggml_nrows(K) >= 2048 &&
-           fattn_mma_new_stageable(K->type) &&
-           (is_mla ? K->type == V->type : fattn_mma_new_stageable(V->type)) &&
+    const bool kv_ok = is_mla ? K->type == V->type && fattn_mma_new_kv_pair_supported(K->type, V->type)
+                              : fattn_mma_new_kv_pair_supported(K->type, V->type);
+    return ggml_nrows(K) >= 2048 && kv_ok &&
            fattn_mma_can_copy_rows(K) && (is_mla || fattn_mma_can_copy_rows(V)) &&
            cp_async_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
 }
