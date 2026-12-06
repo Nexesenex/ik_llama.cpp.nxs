@@ -482,27 +482,71 @@ class Q6_0(__Quant, qtype=GGMLQuantizationType.Q6_0):
 
 class Q6_1(__Quant, qtype=GGMLQuantizationType.Q6_1):
     @classmethod
+    # Implementation of Q6_1 with bit-exact same results as quantize_row_q6_1_ref in ggml-quants.c
     def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
+        n = cls.block_size
 
-        max = blocks.max(axis=-1, keepdims=True)
-        min = blocks.min(axis=-1, keepdims=True)
+        # Reference scans the block sequentially; mirror it so that signed
+        # zeros and non-finite values are handled the same way.
+        min = np.full(n_blocks, np.float32(np.finfo(np.float32).max), dtype=np.float32)
+        max = np.full(n_blocks, np.float32(-np.finfo(np.float32).max), dtype=np.float32)
+        for j in range(n):
+            v = blocks[:, j]
+            min = np.where(v < min, v, min)
+            max = np.where(v > max, v, max)
 
-        d = (max - min) / 63
+        d = ((max - min) / np.float32((1 << 6) - 1)).astype(np.float32)
         with np.errstate(divide="ignore"):
-            id = np.where(d == 0, 0, 1 / d)
-        q = np.trunc((blocks - min) * id + np.float32(0.5), dtype=np.float32).astype(np.uint8).clip(0, 63)
+            id = np.where(d != 0, np.float32(1.0) / d, np.float32(0.0)).astype(np.float32)
 
-        qs = q.reshape((n_blocks, 2, cls.block_size // 2))
-        qs = (qs[..., 0, :] & np.uint8(0x0F)) | (qs[..., 1, :] << np.uint8(4))
+        # The reference casts to int (truncation toward zero). The values are
+        # non-negative, so trunc() matches, and only the upper bound is clamped.
+        q = np.trunc((blocks - min[:, None]) * id[:, None] + np.float32(0.5)).astype(np.int32)
+        q = np.minimum(q, (1 << 6) - 1)
 
-        qh = np.zeros((n_blocks, cls.block_size // 4), dtype=np.uint8)
-        for j in range(cls.block_size // 2):
-            h = ((q[:, j] >> 4) | ((q[:, j + cls.block_size // 2] >> 4) << 2)).astype(np.uint8)
-            qh[:, j % (cls.block_size // 4)] |= (h << 4 * (j // (cls.block_size // 4)))
+        # Joint (d, m) least-squares refit with the codes fixed by the initial
+        # scale. The reference accumulates in double precision, one pair of
+        # elements at a time; keep the same order so the sums round identically.
+        v = blocks.astype(np.float64)
+        qd = q.astype(np.float64)
+        v0, v1 = v[:, :n // 2], v[:, n // 2:]
+        q0, q1 = qd[:, :n // 2], qd[:, n // 2:]
+        w0, w1 = v0 * v0, v1 * v1
 
-        d = d.astype(np.float16).view(np.uint8)
-        m = min.astype(np.float16).view(np.uint8)
+        sumw = np.zeros(n_blocks, dtype=np.float64)
+        sumwq = np.zeros(n_blocks, dtype=np.float64)
+        sumwq2 = np.zeros(n_blocks, dtype=np.float64)
+        sumwx = np.zeros(n_blocks, dtype=np.float64)
+        sumwxq = np.zeros(n_blocks, dtype=np.float64)
+        for j in range(n // 2):
+            a0, a1 = w0[:, j], w1[:, j]
+            b0, b1 = q0[:, j], q1[:, j]
+            c0, c1 = v0[:, j], v1[:, j]
+            sumw += a0 + a1
+            sumwq += a0 * b0 + a1 * b1
+            sumwq2 += a0 * b0 * b0 + a1 * b1 * b1
+            sumwx += a0 * c0 + a1 * c1
+            sumwxq += a0 * b0 * c0 + a1 * b1 * c1
+
+        # D == 0 when the codes are (weighted) constant; the reference then
+        # keeps the naive scale and the block minimum.
+        D = sumw * sumwq2 - sumwq * sumwq
+        refit = D > 0.0
+        D = np.where(refit, D, np.float64(1.0))
+        d = np.where(refit, (sumw * sumwxq - sumwq * sumwx) / D, d.astype(np.float64))
+        m = np.where(refit, (sumwq2 * sumwx - sumwq * sumwxq) / D, min.astype(np.float64))
+
+        # Double -> float -> half, as in the reference.
+        d = d.astype(np.float32).astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
+        m = m.astype(np.float32).astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
+
+        qs = (q[:, :n // 2] & 0x0F).astype(np.uint8) | ((q[:, n // 2:] & 0x0F).astype(np.uint8) << 4)
+
+        qh = np.zeros((n_blocks, n // 4), dtype=np.uint8)
+        for j in range(n // 2):
+            h = (q[:, j] >> 4) | ((q[:, j + n // 2] >> 4) << 2)
+            qh[:, j % (n // 4)] |= (h.astype(np.uint8) << (4 * (j // (n // 4))))
 
         return np.concatenate([d, m, qh, qs], axis=-1)
 
