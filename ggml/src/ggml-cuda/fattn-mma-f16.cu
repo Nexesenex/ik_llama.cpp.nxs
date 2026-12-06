@@ -1,14 +1,6 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-mma-f16-interface.cuh"
 
-// KV cache types that the MMA decode path can stage and expand without a global conversion to f16.
-static inline bool fattn_mma_stageable(const ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 ||
-           type == GGML_TYPE_Q6_0 || type == GGML_TYPE_Q5_0 ||
-           type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q4_1 ||
-           type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_BF16;
-}
-
 // K is more sensitive to quantization than V, so only stage pairs where K does
 // not have fewer bits per weight than V. Q4_0 and IQ4_NL have equal BPW.
 static inline int fattn_mma_bpw_rank(const ggml_type type) {
@@ -26,8 +18,9 @@ static inline int fattn_mma_bpw_rank(const ggml_type type) {
 }
 
 static inline bool fattn_mma_kv_pair_supported(const ggml_type type_K, const ggml_type type_V) {
-    return fattn_mma_stageable(type_K) && fattn_mma_stageable(type_V) &&
-           fattn_mma_bpw_rank(type_K) >= fattn_mma_bpw_rank(type_V);
+    const int rank_K = fattn_mma_bpw_rank(type_K);
+    const int rank_V = fattn_mma_bpw_rank(type_V);
+    return rank_K >= 0 && rank_V >= 0 && rank_K >= rank_V;
 }
 
 static __global__ void k_repack_q(int nelements, int ne0, int ne0_1, const float * src, float * dst1, float * dst2) {
