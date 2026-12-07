@@ -100,7 +100,6 @@ constexpr int fattn_mma_raw_row_bytes = type_KV == GGML_TYPE_Q8_0 ? D/QK8_0 * si
                                         type_KV == GGML_TYPE_Q6_0 ? D/QK6_0 * sizeof(block_q6_0) :
                                         type_KV == GGML_TYPE_Q6_1 ? D/QK6_1 * sizeof(block_q6_1) :
                                         type_KV == GGML_TYPE_Q5_0 ? D/QK5_0 * sizeof(block_q5_0) :
-                                        type_KV == GGML_TYPE_Q5_1 ? D/QK5_1 * sizeof(block_q5_1) :
                                         type_KV == GGML_TYPE_IQ4_NL ? D/QK4_NL * sizeof(block_iq4_nl) :
                                         type_KV == GGML_TYPE_BF16 ? D * sizeof(nv_bfloat16) : 0;
 
@@ -210,20 +209,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_rows(
                     const int h1 = (qh >> (2*j + 1)) & 1;
                     h[j] = make_half2(d*((q & 15) | (h0 << 4)) + dm,
                                       d*(((q >> 8) & 15) | (h1 << 4)) + dm);
-                }
-            } else if constexpr (type_KV == GGML_TYPE_Q5_1) {
-                const block_q5_1 & b = ((const block_q5_1 *) row)[k/QK5_1];
-                const float d = __half2float(b.data.d);
-                const float m = __half2float(b.data.m);
-                const int shift = 4*((k % QK5_1)/(QK5_1/2));
-                const uint8_t qh = b.qh[(k % QK5_1)/8];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint16_t q = ((const uint16_t *) b.qs)[(k % (QK5_1/2))/2 + j] >> shift;
-                    const int h0 = (qh >> (2*j + 0)) & 1;
-                    const int h1 = (qh >> (2*j + 1)) & 1;
-                    h[j] = make_half2(d*((q & 15) | (h0 << 4)) + m,
-                                      d*(((q >> 8) & 15) | (h1 << 4)) + m);
                 }
             } else if constexpr (type_KV == GGML_TYPE_IQ4_NL) {
                 const block_iq4_nl & b = ((const block_iq4_nl *) row)[k/QK4_NL];
@@ -1879,28 +1864,21 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q8_0, GGML_TYPE_Q6_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_0, GGML_TYPE_Q4_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_0, GGML_TYPE_Q6_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_0, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_0, GGML_TYPE_Q5_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_Q4_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_Q6_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_Q6_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_Q5_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_1, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q6_0, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_Q8_0) \
@@ -1908,7 +1886,6 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_Q6_0) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_Q6_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_Q5_0) \
-    X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_Q5_1) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_IQ4_NL) \
     X(ctx0, ctx1, ctx2, GGML_TYPE_BF16, GGML_TYPE_BF16)
 

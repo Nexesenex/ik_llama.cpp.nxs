@@ -21,7 +21,6 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 #ifdef GGML_CUDA_FA_ALL_QUANTS
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q4_0);
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q5_0);
-    FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q5_1);
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q6_0);
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q6_1);
     FATTN_VEC_F32_CASE( 64, GGML_TYPE_F16, GGML_TYPE_Q8_0);
@@ -33,7 +32,6 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q4_0);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q4_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_Q4_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0);
@@ -42,7 +40,6 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_IQ4_NL);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_IQ4_NL);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_IQ4_NL);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_IQ4_NL);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL);
@@ -51,25 +48,14 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q5_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q5_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_Q5_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_Q5_0);
     // FATTN_VEC_F32_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_0);
 
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q5_1);
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q5_1);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_Q5_1);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1);
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_Q5_1);
-    // FATTN_VEC_F32_CASE(128, GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_1);
-
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q6_0);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q6_0);
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q6_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q6_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_Q6_0);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0);
@@ -78,12 +64,10 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0);
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q8_0);
 
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_Q6_1);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_Q6_1);
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_Q6_1);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_Q6_1);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_1, GGML_TYPE_Q6_1);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_Q6_1);
@@ -95,7 +79,6 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
 
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q4_0, GGML_TYPE_F16);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0, GGML_TYPE_F16);
-//     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1, GGML_TYPE_F16);
 //     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q6_0, GGML_TYPE_F16);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_F16);
     FATTN_VEC_F32_CASE(128, GGML_TYPE_F16,  GGML_TYPE_F16);
@@ -142,10 +125,6 @@ void ggml_cuda_flash_attn_ext_vec_f32(ggml_backend_cuda_context & ctx, ggml_tens
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0,   GGML_TYPE_Q5_0)
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q8_0,   GGML_TYPE_Q6_0)
 
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1,   GGML_TYPE_Q4_0)
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1,   GGML_TYPE_IQ4_NL)
-    FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_1,   GGML_TYPE_Q5_0)
-
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0,   GGML_TYPE_Q4_0)
     FATTN_VEC_F32_CASE(128, GGML_TYPE_Q5_0,   GGML_TYPE_IQ4_NL)
 
@@ -182,7 +161,7 @@ bool ggml_cuda_fattn_vec_f32_is_supported([[maybe_unused]] ggml_backend_cuda_con
     if (K->ne[0] == 64) {
         return K->type == GGML_TYPE_F16 &&
               (V->type == GGML_TYPE_F16  || V->type == GGML_TYPE_Q4_0 ||
-               V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q8_0);
+               V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q8_0);
     }
     if (K->ne[0] == 256) {
         if (K->type == V->type) {
@@ -200,18 +179,16 @@ bool ggml_cuda_fattn_vec_f32_is_supported([[maybe_unused]] ggml_backend_cuda_con
         case GGML_TYPE_Q4_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL;
         case GGML_TYPE_Q5_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
                                       V->type == GGML_TYPE_Q5_0;
-        case GGML_TYPE_Q5_1:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
-                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1;
         case GGML_TYPE_Q6_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
-                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q6_0;
+                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q6_0;
         case GGML_TYPE_Q6_1:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
-                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q6_0 ||
+                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q6_0 ||
                                       V->type == GGML_TYPE_Q6_1;
         case GGML_TYPE_Q8_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
-                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q6_0 ||
+                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q6_0 ||
                                       V->type == GGML_TYPE_Q6_1 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_F16;
         case GGML_TYPE_F16:    return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
-                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q5_1 || V->type == GGML_TYPE_Q6_0 ||
+                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q6_0 ||
                                       V->type == GGML_TYPE_Q6_1 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_F16;
         case GGML_TYPE_IQ4_NL: return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL;
         default:               return false;
