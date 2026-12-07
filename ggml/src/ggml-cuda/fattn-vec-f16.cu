@@ -123,8 +123,14 @@ bool ggml_cuda_fattn_vec_f16_is_supported([[maybe_unused]] ggml_backend_cuda_con
     auto V = dst->src[2];
     if (K->ne[0] != V->ne[0]) {
         if (K->ne[0] != 192 || V->ne[0] != 128) return false;
-        if (K->type != V->type) return false;
-        return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0;
+        if (K->type == V->type) {
+            return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0;
+        }
+        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_Q8_0) return true;
+#ifdef GGML_CUDA_FA_ALL_QUANTS
+        if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_F16) return true;
+#endif
+        return false;
     }
 #ifdef GGML_CUDA_FA_ALL_QUANTS
     if (K->ne[0] == 64) {
@@ -155,22 +161,28 @@ bool ggml_cuda_fattn_vec_f16_is_supported([[maybe_unused]] ggml_backend_cuda_con
         default:               return false;
     }
 #else
-    if (K->ne[0] == 128) {
-        if (K->type == V->type) {
-            return K->type == GGML_TYPE_Q4_0 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_IQ4_NL;
-        }
-        return (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_IQ4_NL) ||
-               (K->type == GGML_TYPE_Q6_0 && V->type == GGML_TYPE_Q5_0)   ||
-               (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q6_0)   ||
-               (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_IQ4_NL);
-    }
-    if (K->type != V->type) return false;
     if (K->ne[0] == 64) {
-        return K->type == GGML_TYPE_F16;
+        return K->type == GGML_TYPE_F16 &&
+              (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q8_0);
     }
     if (K->ne[0] == 256) {
-        return K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0;
+        return (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) ||
+               (K->type == GGML_TYPE_F16 && (V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_F16));
     }
-    return false;
+    if (K->ne[0] != 128) return false;
+    // Keep in sync with the #else dispatch above: only pairs with an entry in
+    // the default build are reported as supported.
+    switch (K->type) {
+        case GGML_TYPE_Q4_0:   return V->type == GGML_TYPE_Q4_0;
+        case GGML_TYPE_Q5_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL;
+        case GGML_TYPE_Q6_0:   return V->type == GGML_TYPE_IQ4_NL || V->type == GGML_TYPE_Q5_0;
+        case GGML_TYPE_Q8_0:   return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_IQ4_NL ||
+                                      V->type == GGML_TYPE_Q5_0 || V->type == GGML_TYPE_Q6_0 ||
+                                      V->type == GGML_TYPE_Q8_0;
+        case GGML_TYPE_F16:    return V->type == GGML_TYPE_Q4_0 || V->type == GGML_TYPE_Q8_0 ||
+                                      V->type == GGML_TYPE_F16;
+        case GGML_TYPE_IQ4_NL: return V->type == GGML_TYPE_IQ4_NL;
+        default:               return false;
+    }
 #endif
 }
