@@ -2313,9 +2313,15 @@ static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tens
 static bool fattn_mma_can_copy_rows(const ggml_tensor * kv) {
     const size_t row_bytes = ggml_row_size(kv->type, kv->ne[0]);
     if (row_bytes % 16 == 8) {
-        return true;
+        // 8-byte copies only need 8-byte alignment for the base and every row stride.
+        return uintptr_t(kv->data) % 8 == 0 &&
+               kv->nb[1] % 8 == 0 &&
+               (kv->ne[2] <= 1 || kv->nb[2] % 8 == 0) &&
+               (kv->ne[3] <= 1 || kv->nb[3] % 8 == 0);
     }
-    if (uintptr_t(kv->data) % 16 || (kv->ne[2] > 1 && kv->nb[2] % 16)) {
+    if (uintptr_t(kv->data) % 16 ||
+            (kv->ne[2] > 1 && kv->nb[2] % 16) ||
+            (kv->ne[3] > 1 && kv->nb[3] % 16)) {
         return false;
     }
     return row_bytes % 16 ? kv->nb[1] == row_bytes : kv->nb[1] % 16 == 0;
