@@ -13,7 +13,6 @@ static constexpr __device__ int fattn_mma_raw_row_bytes(int n) {
            type_KV == GGML_TYPE_Q6_1 ? n/QK6_1 * sizeof(block_q6_1) :
            type_KV == GGML_TYPE_Q5_0 ? n/QK5_0 * sizeof(block_q5_0) :
            type_KV == GGML_TYPE_Q5_1 ? n/QK5_1 * sizeof(block_q5_1) :
-           type_KV == GGML_TYPE_Q4_1 ? n/QK4_1 * sizeof(block_q4_1) :
            type_KV == GGML_TYPE_IQ4_NL ? n/QK4_NL * sizeof(block_iq4_nl) :
            type_KV == GGML_TYPE_BF16 ? n * sizeof(nv_bfloat16) : n * sizeof(half);
 }
@@ -171,17 +170,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_expand_inplace(
                     const int h1 = (qh >> (2*j + 1)) & 1;
                     h[j] = make_half2(d*((q & 15) | (h0 << 4)) + m,
                                       d*(((q >> 8) & 15) | (h1 << 4)) + m);
-                }
-            } else if constexpr (type_KV == GGML_TYPE_Q4_1) {
-                const block_q4_1 & b = ((const block_q4_1 *) row)[k/QK4_1];
-                const float d = __half2float(b.data.d);
-                const float m = __half2float(b.data.m);
-                const int shift = 4*((k % QK4_1)/(QK4_1/2));
-                half2 * h = (half2 *) &expanded[t];
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const uint16_t q = ((const uint16_t *) b.qs)[(k % (QK4_1/2))/2 + j] >> shift;
-                    h[j] = make_half2(d*(q & 15) + m, d*((q >> 8) & 15) + m);
                 }
             } else if constexpr (type_KV == GGML_TYPE_IQ4_NL) {
                 const block_iq4_nl & b = ((const block_iq4_nl *) row)[k/QK4_NL];
