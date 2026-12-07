@@ -7,7 +7,6 @@ static inline int fattn_mma_bpw_rank(const ggml_type type) {
     switch (type) {
         case GGML_TYPE_BF16:   return 9;
         case GGML_TYPE_Q8_0:   return 8;
-        case GGML_TYPE_Q6_1:   return 7;
         case GGML_TYPE_Q6_0:   return 6;
         case GGML_TYPE_Q5_0:   return 4;
         case GGML_TYPE_Q4_0:   return 2;
@@ -179,7 +178,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16_staged_case(
                 case GGML_TYPE_Q8_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst); return;
                 case GGML_TYPE_Q4_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst); return;
                 case GGML_TYPE_Q6_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q6_0>(ctx, dst); return;
-                case GGML_TYPE_Q6_1: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q6_1>(ctx, dst); return;
                 case GGML_TYPE_Q5_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q5_0>(ctx, dst); return;
                 case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
                 default: break;
@@ -198,16 +196,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16_staged_case(
                 case GGML_TYPE_Q6_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_0, GGML_TYPE_Q6_0>(ctx, dst); return;
                 case GGML_TYPE_Q5_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_0, GGML_TYPE_Q5_0>(ctx, dst); return;
                 case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_0, GGML_TYPE_IQ4_NL>(ctx, dst); return;
-                default: break;
-            }
-            break;
-        case GGML_TYPE_Q6_1:
-            switch (type_V) {
-                case GGML_TYPE_Q4_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_1, GGML_TYPE_Q4_0>(ctx, dst); return;
-                case GGML_TYPE_Q6_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_1, GGML_TYPE_Q6_0>(ctx, dst); return;
-                case GGML_TYPE_Q6_1: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_1, GGML_TYPE_Q6_1>(ctx, dst); return;
-                case GGML_TYPE_Q5_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_1, GGML_TYPE_Q5_0>(ctx, dst); return;
-                case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_Q6_1, GGML_TYPE_IQ4_NL>(ctx, dst); return;
                 default: break;
             }
             break;
@@ -231,7 +219,6 @@ static void ggml_cuda_flash_attn_ext_mma_f16_staged_case(
                 case GGML_TYPE_Q8_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_Q8_0>(ctx, dst); return;
                 case GGML_TYPE_Q4_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_Q4_0>(ctx, dst); return;
                 case GGML_TYPE_Q6_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_Q6_0>(ctx, dst); return;
-                case GGML_TYPE_Q6_1: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_Q6_1>(ctx, dst); return;
                 case GGML_TYPE_Q5_0: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_Q5_0>(ctx, dst); return;
                 case GGML_TYPE_IQ4_NL: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_IQ4_NL>(ctx, dst); return;
                 case GGML_TYPE_BF16: ggml_cuda_flash_attn_ext_mma_f16_case<D, ncols1, ncols2, GGML_TYPE_BF16, GGML_TYPE_BF16>(ctx, dst); return;
