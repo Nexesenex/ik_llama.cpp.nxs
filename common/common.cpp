@@ -5048,6 +5048,10 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.cache_ram_n_min = std::stoi(argv[i]);
         return true;
     }
+    if (arg == "-eus" || arg == "--expert-usage-stats") {
+        params.expert_usage_stats = true;
+        return true;
+    }
     if (arg == "--pos") {
         CHECK_ARG
         params.i_pos = std::stoi(argv[i]);
@@ -5299,6 +5303,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-cram, --cache-ram N",          "set the maximum cache size in MiB (default: %d, -1 - no limit, 0 - disable)",params.cache_ram_mib });
     options.push_back({ "*",           "-crs,  --cache-ram-similarity N",           "minimum fraction of a cached entry that must match the new prompt for that entry to be reusable; lcp eviction also reuses an entry with a checkpoint inside the shared part (default: %.2f).",params.cache_ram_similarity });
     options.push_back({ "*",           "-cram-n-min N, --cache-ram-n-min N",           "minimum number of the cached tokens that triggers prompt cache (default: %d).", params.cache_ram_n_min });
+    options.push_back({ "*",           "-eus, --expert-usage-stats",       "log a descending MoE expert usage ranking after PP_OK and TG_STOP (reads the ffn_moe_topk tensors back to the host, slower; use --parallel 1 for per-request stats)" });
     options.push_back({ "*",           "-n,    --predict N",            "number of tokens to predict (default: %d, -1 = infinity, -2 = until context filled)", params.n_predict });
     options.push_back({ "*",           "-tgsl, --token-generation-speed-limit N", "limit token generation speed to N tokens per second (approx, 0.25s quantum, 0 = disabled, default: %.1f)", (double)params.token_generation_speed_limit });
     options.push_back({ "*",           "-b,    --batch-size N",         "logical maximum batch size (default: %d)", params.n_batch });

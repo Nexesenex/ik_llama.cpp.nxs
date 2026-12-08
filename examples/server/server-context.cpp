@@ -22,6 +22,8 @@
 #include <regex>
 #include <exception>
 #include <unordered_map>
+#include <cstring>
+#include <cstdlib>
 
 // scratch buffer for the text history without media positions (the main loop is single-threaded)
 static std::vector<llama_token> spec_text_scratch;
@@ -255,6 +257,235 @@ static bool lora_scale_valid(double scale) {
     return std::fabs(scale) <= 1000.0;
 }
 
+void server_expert_usage::reset() {
+    counts.clear();
+    readback.clear();
+}
+
+static bool server_expert_usage_is_topk(const struct ggml_tensor * t) {
+    return strncmp(t->name, "ffn_moe_topk", 12) == 0;
+}
+
+static int server_expert_usage_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * usage = static_cast<server_expert_usage *>(user_data);
+    if (usage == nullptr || !usage->enabled || !server_expert_usage_is_topk(t)) {
+        return 0;
+    }
+    if (ask) {
+        return 1;
+    }
+    usage->add(t);
+    return 1;
+}
+
+void server_expert_usage::add(const struct ggml_tensor * topk) {
+    if (topk->type != GGML_TYPE_I32) {
+        return;
+    }
+
+    // ffn_moe_topk-<layer>: keep the layer dimension so the ranking can show
+    // the layer where each expert id is used the most
+    const char * dash = strrchr(topk->name, '-');
+    const int32_t layer = dash != nullptr ? atoi(dash + 1) : -1;
+    if (layer < 0) {
+        return;
+    }
+
+    const uint8_t * data = nullptr;
+    if (topk->buffer != nullptr && topk->data != nullptr && ggml_backend_buffer_is_host(topk->buffer)) {
+        data = static_cast<const uint8_t *>(topk->data);
+    } else {
+        const size_t nbytes = ggml_nbytes(topk);
+        readback.resize(nbytes);
+        ggml_backend_tensor_get(topk, readback.data(), 0, nbytes);
+        data = readback.data();
+    }
+
+    // selected_experts is [n_expert_used, n_tokens] (and occasionally 3D)
+    const int64_t ne0 = topk->ne[0];
+    const int64_t ne1 = topk->ne[1];
+    const int64_t ne2 = topk->ne[2];
+    for (int64_t i2 = 0; i2 < ne2; ++i2) {
+        for (int64_t i1 = 0; i1 < ne1; ++i1) {
+            const uint8_t * row = data + i2*topk->nb[2] + i1*topk->nb[1];
+            for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                const int32_t expert = *reinterpret_cast<const int32_t *>(row + i0*topk->nb[0]);
+                if (expert < 0) {
+                    // -ser marks experts dropped by smart expert reduction with -1
+                    continue;
+                }
+                if ((size_t) layer >= counts.size()) {
+                    counts.resize((size_t) layer + 1);
+                }
+                auto & layer_counts = counts[layer];
+                if ((size_t) expert >= layer_counts.size()) {
+                    layer_counts.resize((size_t) expert + 1, 0);
+                }
+                layer_counts[expert]++;
+            }
+        }
+    }
+}
+
+std::vector<std::vector<uint64_t>> server_expert_usage::diff(
+        const std::vector<std::vector<uint64_t>> & after,
+        const std::vector<std::vector<uint64_t>> & before) {
+    std::vector<std::vector<uint64_t>> out = after;
+    if (out.size() < before.size()) {
+        out.resize(before.size());
+    }
+    for (size_t layer = 0; layer < before.size(); ++layer) {
+        if (out[layer].size() < before[layer].size()) {
+            out[layer].resize(before[layer].size(), 0);
+        }
+        for (size_t expert = 0; expert < before[layer].size(); ++expert) {
+            out[layer][expert] = out[layer][expert] >= before[layer][expert]
+                ? out[layer][expert] - before[layer][expert]
+                : 0;
+        }
+    }
+    return out;
+}
+
+// Returns rows of 3 entries, e.g. "e26(L20)=50432 e128(L20)=46699 ...".
+// The count is the global total across layers and (L<n>) is the layer where
+// that expert id received the most selections.
+std::vector<std::string> server_expert_usage::rank_rows(
+        const std::vector<std::vector<uint64_t>> & counts,
+        uint64_t & total, int32_t & n_used) {
+    size_t n_experts = 0;
+    for (const auto & layer : counts) {
+        n_experts = std::max(n_experts, layer.size());
+    }
+
+    struct ranked_expert {
+        uint64_t total;
+        int32_t  expert;
+        int32_t  layer;
+    };
+
+    std::vector<ranked_expert> used;
+    used.reserve(n_experts);
+    total = 0;
+    for (size_t expert = 0; expert < n_experts; ++expert) {
+        uint64_t sum = 0;
+        uint64_t best = 0;
+        int32_t best_layer = 0;
+        for (size_t layer = 0; layer < counts.size(); ++layer) {
+            const uint64_t n = expert < counts[layer].size() ? counts[layer][expert] : 0;
+            sum += n;
+            if (n > best) {
+                best = n;
+                best_layer = (int32_t) layer;
+            }
+        }
+        if (sum == 0) {
+            continue;
+        }
+        used.push_back({sum, (int32_t) expert, best_layer});
+        total += sum;
+    }
+    std::sort(used.begin(), used.end(), [](const ranked_expert & a, const ranked_expert & b) {
+        return a.total != b.total ? a.total > b.total : a.expert < b.expert;
+    });
+
+    n_used = (int32_t) used.size();
+
+    constexpr size_t n_cols = 3;
+    const size_t n_rows = (used.size() + n_cols - 1) / n_cols;
+    std::vector<std::vector<std::string>> cells(n_rows, std::vector<std::string>(n_cols));
+    std::vector<size_t> widths(n_cols, 0);
+    for (size_t i = 0; i < used.size(); ++i) {
+        const auto & e = used[i];
+        const size_t row = i / n_cols;
+        const size_t col = i % n_cols;
+        cells[row][col] = "e" + std::to_string(e.expert) +
+                          "(L" + std::to_string(e.layer) + ")=" +
+                          std::to_string(e.total);
+        widths[col] = std::max(widths[col], cells[row][col].size());
+    }
+
+    std::vector<std::string> rows;
+    rows.reserve(n_rows);
+    for (size_t row = 0; row < n_rows; ++row) {
+        std::string line;
+        for (size_t col = 0; col < n_cols && !cells[row][col].empty(); ++col) {
+            if (col > 0) {
+                line += ' ';
+            }
+            line += cells[row][col];
+            if (col + 1 < n_cols && !cells[row][col + 1].empty()) {
+                line.append(widths[col] - cells[row][col].size(), ' ');
+            }
+        }
+        rows.push_back(std::move(line));
+    }
+    return rows;
+}
+
+// Short function name keeps the aligned rank rows inside narrow log windows.
+static void e_u_s(const char * msg,
+        const std::vector<std::vector<uint64_t>> & counts,
+        const std::vector<std::vector<uint64_t>> & before) {
+    uint64_t total = 0;
+    int32_t n_used = 0;
+    const auto delta = server_expert_usage::diff(counts, before);
+    const auto rows = server_expert_usage::rank_rows(delta, total, n_used);
+    LOG_INFO(msg, {
+        {"n_exp", n_used},
+        {"tot",   total},
+    });
+    for (const auto & row : rows) {
+        LOG_INFO(msg, {
+            {"rank", row},
+        });
+    }
+}
+
+void server_context::expert_usage_begin_prompt(server_slot & slot) {
+    if (!expert_usage.enabled) {
+        return;
+    }
+    slot.expert_usage_pp_start = expert_usage.counts;
+    slot.expert_usage_pp_end.clear();
+    slot.expert_usage_pp_started = true;
+    slot.expert_usage_pp_ready = false;
+    slot.expert_usage_final_logged = false;
+}
+
+void server_context::expert_usage_log_prompt(server_slot & slot) {
+    if (!expert_usage.enabled) {
+        return;
+    }
+    e_u_s("PP_EXP", expert_usage.counts, slot.expert_usage_pp_start);
+    slot.expert_usage_pp_end = expert_usage.counts;
+    slot.expert_usage_pp_ready = true;
+}
+
+void server_context::expert_usage_log_generation(server_slot & slot) {
+    // a cancelled request can race with the normal end-of-generation path;
+    // log the final phase only once per task
+    if (!expert_usage.enabled || !slot.expert_usage_pp_ready || slot.expert_usage_final_logged) {
+        return;
+    }
+    slot.expert_usage_final_logged = true;
+    e_u_s("TG_EXP", expert_usage.counts, slot.expert_usage_pp_end);
+}
+
+void server_context::expert_usage_log_cancel(server_slot & slot) {
+    if (!expert_usage.enabled || slot.expert_usage_final_logged) {
+        return;
+    }
+    if (slot.expert_usage_pp_ready) {
+        // generation was interrupted: report the TG delta
+        expert_usage_log_generation(slot);
+    } else if (slot.expert_usage_pp_started) {
+        // prompt processing was interrupted before PP_OK: report the partial PP delta
+        slot.expert_usage_final_logged = true;
+        e_u_s("PP_EXP", expert_usage.counts, slot.expert_usage_pp_start);
+    }
+}
+
 bool server_context::load_model(const gpt_params& params_) {
     params_base = params_;
     if (params_base.power_sleep < 100) {
@@ -266,8 +497,21 @@ bool server_context::load_model(const gpt_params& params_) {
         const int32_t n_draft = params_base.speculative.has_stage_chain() ? params_base.speculative.get_max_stage_n_max() : 0;
         params_base.worst_graph_tokens = std::min(params_base.n_ubatch == 0 ? params_base.n_batch : params_base.n_ubatch, params_base.n_parallel*(1 + n_draft));
     }
+    expert_usage.enabled = params_base.expert_usage_stats;
+    if (expert_usage.enabled) {
+        expert_usage.reset();
+        params_base.cb_eval = server_expert_usage_cb;
+        params_base.cb_eval_user_data = &expert_usage;
+    }
 
     llama_init_result llama_init = llama_init_from_gpt_params(params_base);
+
+    if (params_base.expert_usage_stats) {
+        // The target context owns the callback now. Do not let draft/MTP
+        // contexts inherit it and pollute the target model routing counts.
+        params_base.cb_eval = nullptr;
+        params_base.cb_eval_user_data = nullptr;
+    }
 
     model = llama_init.model;
     ctx = llama_init.context;
@@ -708,6 +952,13 @@ void server_slot::reset() {
     n_draft_accepted = 0;
     n_draft_by_depth.clear();
     n_draft_accepted_by_depth.clear();
+
+    expert_usage_pp_start.clear();
+    expert_usage_pp_end.clear();
+    expert_usage_pp_started = false;
+    expert_usage_pp_ready = false;
+    expert_usage_final_logged = false;
+
     chat_msg = {};
     json_schema = json();
     generated_tool_call_ids.clear();
@@ -3706,6 +3957,8 @@ void server_context::process_single_task(server_task&& task) {
         for (auto& slot : slots) {
             if (slot.id_task == task.id_target) {
                 slot.release();
+                // report the expert usage accumulated before the cancel
+                expert_usage_log_cancel(slot);
                 slot.print_timings();
                 break;
             }
@@ -5479,6 +5732,7 @@ void server_context::b_p_p(const int32_t n_ubatch, const int32_t n_batch,  int32
                         {"n_ptp",   slot.n_prompt_tokens_processed},
                         {"Tot",   slot.n_prompt_tokens - slot.n_past_start},
                     });
+                    expert_usage_begin_prompt(slot);
                 }
 
                 if (slot.embedding) {
@@ -5852,6 +6106,7 @@ void server_context::speculative_decoding_accept() {
                 {"pp_ms",    std::round(slot.t_prompt_processing * 100) / 100},
                 {"TotCurPP t/s",    std::round((slot.t_prompt_processing > 0.0 ? n_processed * 1e3 / slot.t_prompt_processing : 0.0) * 100) / 100},
             });
+            expert_usage_log_prompt(slot);
             if (params_base.ctx_checkpoints_tolerance <= 0 && params_base.do_checkpoint) {
                 create_checkpoint(slot);
             }
@@ -6031,6 +6286,7 @@ void server_context::release_slot_after_final_response(server_slot & slot) {
             {"stop_reason",  "unknown"},
         });
     }
+    expert_usage_log_generation(slot);
     slot.print_timings();
     if (params_base.do_checkpoint) {
         if (params_base.ctx_checkpoints_interval_gating) {
@@ -6658,6 +6914,7 @@ void server_context::p_b_t(int32_t & n_batch) {
                     {"pp_ms",    std::round(slot.t_prompt_processing * 100) / 100},
                     {"TotCurPP t/s",    std::round((slot.t_prompt_processing > 0.0 ? n_processed * 1e3 / slot.t_prompt_processing : 0.0) * 100) / 100},
                     });
+                expert_usage_log_prompt(slot);
                 // create checkpoint after prompt processing ends
                 if (params_base.ctx_checkpoints_tolerance<=0 && params_base.do_checkpoint) {
                     //if (llama_model_has_recurrent(llama_get_model(slot.ctx)) && slot.n_buffer > 0) {

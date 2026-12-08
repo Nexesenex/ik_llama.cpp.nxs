@@ -7,8 +7,10 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 
@@ -24,6 +26,26 @@ enum slot_command {
     SLOT_COMMAND_NONE,
     SLOT_COMMAND_LOAD_PROMPT,
     SLOT_COMMAND_RELEASE,
+};
+
+// --expert-usage-stats: counts MoE routing selections (ffn_moe_topk) read back
+// through the scheduler eval callback so PP_OK/TG_STOP can log a ranking.
+// counts[layer][expert] keeps the layer dimension so each ranked expert id can
+// be annotated with the layer where it received the most selections.
+struct server_expert_usage {
+    bool enabled = false;
+
+    std::vector<std::vector<uint64_t>> counts;   // [layer][expert] selections
+    std::vector<uint8_t>               readback; // scratch buffer for device tensor readback
+
+    void reset();
+    void add(const struct ggml_tensor * topk);
+    static std::vector<std::vector<uint64_t>> diff(
+            const std::vector<std::vector<uint64_t>> & after,
+            const std::vector<std::vector<uint64_t>> & before);
+    static std::vector<std::string> rank_rows(
+            const std::vector<std::vector<uint64_t>> & counts,
+            uint64_t & total, int32_t & n_used);
 };
 
 struct server_slot {
@@ -197,6 +219,13 @@ struct server_slot {
     size_t n_sent_text = 0; // number of sent text character
     size_t n_sent_token_probs = 0;
 
+    // --expert-usage-stats snapshots (global per-layer routing counts at PP start/end)
+    std::vector<std::vector<uint64_t>> expert_usage_pp_start;
+    std::vector<std::vector<uint64_t>> expert_usage_pp_end;
+    bool expert_usage_pp_started = false;
+    bool expert_usage_pp_ready = false;
+    bool expert_usage_final_logged = false;
+
     int64_t t_start_process_prompt;
     int64_t t_start_generation;
     int64_t t_start_batch_100 = 0;
@@ -308,6 +337,8 @@ struct server_context {
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+
+    server_expert_usage expert_usage;
 
     common_chat_templates_ptr chat_templates;
     server_chat_params  chat_params;
@@ -463,4 +494,9 @@ struct server_context {
     void create_checkpoint_at_interval(server_slot & slot);
 
     void release_slot_after_final_response(server_slot & slot);
+
+    void expert_usage_begin_prompt(server_slot & slot);
+    void expert_usage_log_prompt(server_slot & slot);
+    void expert_usage_log_generation(server_slot & slot);
+    void expert_usage_log_cancel(server_slot & slot);
 };
