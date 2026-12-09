@@ -8351,6 +8351,44 @@ void yaml_dump_vector_int(FILE * stream, const char * prop_name, const std::vect
     fprintf(stream, "%d]\n", data.back());
 }
 
+// double-quote and escape a string for a YAML flow/block sequence item
+static std::string yaml_quote_string(const std::string & data) {
+    std::string out = "\"";
+    for (unsigned char c : data) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\x%02x", c);
+                    out += buf;
+                } else {
+                    out += (char) c;
+                }
+        }
+    }
+    out += '"';
+    return out;
+}
+
+static void yaml_dump_vector_string(FILE * stream, const char * prop_name, const std::vector<std::string> & data) {
+    if (data.empty()) {
+        fprintf(stream, "%s:\n", prop_name);
+        return;
+    }
+
+    // a block sequence keeps the output valid YAML even when an item contains
+    // commas or flow indicators ([, ], {, }, etc.)
+    fprintf(stream, "%s:\n", prop_name);
+    for (const auto & item : data) {
+        fprintf(stream, "  - %s\n", yaml_quote_string(item).c_str());
+    }
+}
+
 void yaml_dump_string_multiline(FILE * stream, const char * prop_name, const char * data) {
     std::string data_str(data == NULL ? "" : data);
 
@@ -8446,10 +8484,7 @@ void yaml_dump_non_result_info(FILE * stream, const gpt_params & params, const l
     fprintf(stream, "dry_penalty_last_n: %d # default: -1 (0 = disable, -1 = context size)\n", sparams.dry_penalty_last_n);
     fprintf(stream, "escape: %s # default: false\n", params.escape ? "true" : "false");
     fprintf(stream, "eos_token_probability: %f # default: 1.0\n", sparams.eos_token_probability);
-    fprintf(stream, "special_eosg_token: %s # default: \n", sparams.special_eosg_tokens.empty() ? "\"\"" : sparams.special_eosg_tokens.front().c_str());
-    for (size_t i = 1; i < sparams.special_eosg_tokens.size(); i++) {
-        fprintf(stream, "  - %s\n", sparams.special_eosg_tokens[i].c_str());
-    }
+    yaml_dump_vector_string(stream, "special_eosg_token", sparams.special_eosg_tokens);
     fprintf(stream, "file: # never logged, see prompt instead. Can still be specified for input.\n");
     fprintf(stream, "frequency_penalty: %f # default: 0.0 \n", sparams.penalty_freq);
     yaml_dump_string_multiline(stream, "grammar", sparams.grammar.grammar.c_str());

@@ -867,7 +867,9 @@ static llama_token llama_sampling_sample_impl(
             logits[window[i].id] = saved[i];
         }
 
-        return id;
+        // the fast path bypasses the candidate queue, but the special EOG string check is
+        // a property of the picked token, so it must still run (temp == 0 is allowed here)
+        return llama_sampling_check_special_eog(ctx_sampling, ctx_main, id);
     }
 
     std::vector<float> original_logits;
