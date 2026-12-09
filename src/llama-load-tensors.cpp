@@ -540,7 +540,10 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
         tot_vram_total += vram_total[i];
         if (vram_total[i] < min_vram_gpu_vram_total) { min_vram_gpu_vram_total = vram_total[i]; min_vram_gpu_index = i; }
     }
-    int nchunk = nr / granularity;
+    // nr can be smaller than granularity (e.g. a single KV head with a block-aligned
+    // granularity). Keep one chunk then: the remainder below gives it the whole tensor,
+    // and the VRAM ceiling math must not divide by zero.
+    int nchunk = std::max(1, nr / std::max(1, granularity));
     std::vector<int> result(splits.size());
     float last_split = 0;
     int sum = 0;
@@ -578,6 +581,7 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
                 if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
                     float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
                     if (mem_used[i] >= vram_total[i] * cf) {
+                        last_split = splits[i];  // keep delta shares consistent for the next GPU
                         continue;
                     }
                 }
@@ -603,13 +607,14 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
     while (sum < nchunk) {
         last_split = 0;
         float best_err = -INFINITY;
+        float best_err_any = -INFINITY;
         int ibest = -1;
+        int ibest_any = -1;
         for (int i = 0; i < (int)splits.size(); ++i) {
+            bool at_ceiling = false;
             if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
                 float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
-                if (mem_used[i] >= vram_total[i] * cf) {
-                    continue;
-                }
+                at_ceiling = mem_used[i] >= vram_total[i] * cf;
             }
             float p = splits[i] - last_split;
             p += (p - 1.f*mem_used[i]/tot_memory_used);
@@ -620,12 +625,18 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
             }
             float n_want = p*nchunk;
             float err = n_want - result[i];
-            if (err > best_err) {
+            if (err > best_err_any) {
+                best_err_any = err; ibest_any = i;
+            }
+            if (!at_ceiling && err > best_err) {
                 best_err = err; ibest = i;
             }
             last_split = splits[i];
         }
-        if (ibest < 0) break;  // all GPUs at ceiling, can't add more
+        // Skip the ceiling only when every GPU is at/over it: dropping the remaining
+        // chunks would leave the split tensor short of `nr`, so rows would be missing
+        // from every device. Exceeding the soft VRAM reserve is the lesser evil.
+        if (ibest < 0) ibest = ibest_any;
         ++result[ibest];
         ++sum;
     }
