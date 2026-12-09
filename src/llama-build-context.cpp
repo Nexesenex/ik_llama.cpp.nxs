@@ -3195,7 +3195,11 @@ llm_expert_gating_func_type   gating_op,
                     split_exps_up_gate_b ? split_exps_up_gate_b->splits[id] : nullptr);
         cb(routed_out, "routed_out", il_cb);
 
-        if (split_up_shexp) {
+        // The shared expert may hold fewer block-aligned shards than there are
+        // routed devices (a quantized row cannot be split inside a block).
+        // Skip it on devices without a shard: the other shards still cover all
+        // shared rows, and the per-device results are summed at the end.
+        if (split_up_shexp && split_up_shexp->splits[id]) {
             GGML_ASSERT(!split_up_b_shexp   || split_up_b_shexp->n_device   == n_device);
             GGML_ASSERT(!split_gate_b_shexp || split_gate_b_shexp->n_device == n_device);
             GGML_ASSERT(!split_down_b_shexp || split_down_b_shexp->n_device == n_device);

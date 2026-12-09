@@ -8472,17 +8472,29 @@ bool create_tensors_helper::create_tensors() {
                         int exp_rows = layer.ffn_down_exps->ne[0];
                         if (exp_rows > 0 && shexp_rows % exp_rows == 0) {
                             int ratio = shexp_rows / exp_rows;
-                            split.resize(ffn_split.size());
-                            for (size_t i = 0; i < ffn_split.size(); ++i) {
-                                split[i] = ffn_split[i] * ratio;
+                            // The routed split granularity is derived from the routed
+                            // tensor's block size, which may be finer than the shared
+                            // tensor's. Only reuse it when every scaled shard stays a
+                            // whole number of shared blocks.
+                            int unit = (int)ggml_blck_size(layer.ffn_down_shexp->type);
+                            if (unit < 1) unit = 1;
+                            bool aligned = true;
+                            for (size_t i = 0; i < ffn_split.size() && aligned; ++i) {
+                                if ((ffn_split[i] * ratio) % unit != 0) aligned = false;
                             }
-                            use_ratio = true;
+                            if (aligned) {
+                                split.resize(ffn_split.size());
+                                for (size_t i = 0; i < ffn_split.size(); ++i) {
+                                    split[i] = ffn_split[i] * ratio;
+                                }
+                                use_ratio = true;
+                            }
                         }
                     }
                     if (!use_ratio) {
-                        // An exact multiple (including 1x) is already handled by use_ratio, so
-                        // reaching this point with a non-empty ffn_split means the shared width
-                        // is not a multiple of the routed width. Reusing ffn_split verbatim
+                        // A block-aligned exact multiple (including 1x) is already handled by
+                        // use_ratio, so reaching this point with a non-empty ffn_split means the
+                        // shared width is not a usable multiple of the routed width. Reusing ffn_split verbatim
                         // would size the shared shards for the routed row count: the split
                         // set_tensor would then drop trailing rows or read past the source
                         // tensor. Lay the shared rows out with the same per-device proportions
@@ -8496,7 +8508,6 @@ bool create_tensors_helper::create_tensors() {
                             int nunit = nr / unit;
                             int npos = 0;
                             for (auto s : ffn_split) npos += s > 0;
-                            if (nunit < npos) { unit = 1; nunit = nr; }
                             split.assign(ffn_split.size(), 0);
                             double total = 0;
                             for (auto s : ffn_split) total += s;
@@ -8507,11 +8518,31 @@ bool create_tensors_helper::create_tensors() {
                                         want[j] = ffn_split[j] * double(nunit) / total;
                                     }
                                 }
-                                // every routed device must keep at least one shared unit
+                                // Give every routed device a shared unit when the row
+                                // layout has enough block-aligned units for them. A
+                                // quantized tensor cannot be split inside a block, so
+                                // when there are fewer units than routed devices, keep
+                                // the units aligned and give them to the devices with
+                                // the largest routed share. The graph skips the shared
+                                // FFN on a device whose shard is missing; the remaining
+                                // shards still cover every shared row.
                                 int assigned = 0;
-                                for (int j = 0; j < int(split.size()) && assigned < nunit; ++j) {
-                                    if (want[j] > 0) {
-                                        split[j] = 1;
+                                if (nunit >= npos) {
+                                    for (int j = 0; j < int(split.size()); ++j) {
+                                        if (want[j] > 0) {
+                                            split[j] = 1;
+                                            ++assigned;
+                                        }
+                                    }
+                                } else {
+                                    std::vector<std::pair<double, int>> order;
+                                    for (int j = 0; j < int(split.size()); ++j) {
+                                        if (want[j] > 0) order.emplace_back(want[j], j);
+                                    }
+                                    std::partial_sort(order.begin(), order.begin() + nunit, order.end(),
+                                            std::greater<std::pair<double, int>>{});
+                                    for (int k = 0; k < nunit; ++k) {
+                                        split[order[k].second] = 1;
                                         ++assigned;
                                     }
                                 }
