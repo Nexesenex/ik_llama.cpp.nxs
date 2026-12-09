@@ -8480,28 +8480,56 @@ bool create_tensors_helper::create_tensors() {
                         }
                     }
                     if (!use_ratio) {
-                        if (!ffn_split.empty() && ffn_split.size() > 1) {
-                            split = ffn_split;
-                        } else if (!ffn_split.empty()) {
-                            int ffn_granularity = std::max<int>(16, ggml_blck_size(layer.ffn_down_shexp->type));
-                            {
-                                int nr = layer.ffn_down_shexp->ne[0];
-                                for (int64_t g = split_granularity_ceiling; g > ffn_granularity; g /= 2) {
-                                    if (nr % g == 0) {
-                                        ffn_granularity = (int)g;
-                                        break;
+                        // An exact multiple (including 1x) is already handled by use_ratio, so
+                        // reaching this point with a non-empty ffn_split means the shared width
+                        // is not a multiple of the routed width. Reusing ffn_split verbatim
+                        // would size the shared shards for the routed row count: the split
+                        // set_tensor would then drop trailing rows or read past the source
+                        // tensor. Lay the shared rows out with the same per-device proportions
+                        // instead, keeping the zero/nonzero pattern of ffn_split: the
+                        // tensor-parallel graph only builds the shared FFN on the devices that
+                        // hold routed experts.
+                        if (!ffn_split.empty()) {
+                            const int nr = (int)layer.ffn_down_shexp->ne[0];
+                            int unit = (int)ggml_blck_size(layer.ffn_down_shexp->type);
+                            if (unit < 1 || nr % unit != 0) unit = 1;
+                            int nunit = nr / unit;
+                            int npos = 0;
+                            for (auto s : ffn_split) npos += s > 0;
+                            if (nunit < npos) { unit = 1; nunit = nr; }
+                            split.assign(ffn_split.size(), 0);
+                            double total = 0;
+                            for (auto s : ffn_split) total += s;
+                            std::vector<double> want(ffn_split.size(), 0.0);
+                            if (npos > 0 && total > 0) {
+                                for (int j = 0; j < int(ffn_split.size()); ++j) {
+                                    if (ffn_split[j] > 0) {
+                                        want[j] = ffn_split[j] * double(nunit) / total;
                                     }
                                 }
+                                // every routed device must keep at least one shared unit
+                                int assigned = 0;
+                                for (int j = 0; j < int(split.size()) && assigned < nunit; ++j) {
+                                    if (want[j] > 0) {
+                                        split[j] = 1;
+                                        ++assigned;
+                                    }
+                                }
+                                while (assigned < nunit) {
+                                    int jbest = -1;
+                                    for (int j = 0; j < int(split.size()); ++j) {
+                                        if (want[j] <= 0) continue;
+                                        if (jbest < 0 || want[j] - split[j] > want[jbest] - split[jbest]) jbest = j;
+                                    }
+                                    if (jbest < 0) break;
+                                    ++split[jbest];
+                                    ++assigned;
+                                }
                             }
-                            std::vector<float> ratios(ffn_split.size());
-                            float sum = 0;
-                            for (int j = 0; j < int(ffn_split.size()); ++j) {
-                                sum += ffn_split[j];
-                                ratios[j] = sum;
-                            }
-                            for (auto& s : ratios) s /= sum;
-                            split = create_split(layer.ffn_down_shexp->ne[0], ffn_granularity, ratios, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_shexp), model.split_vram_reserve_factor,
-                                model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
+                            for (auto& s : split) s *= unit;
+                            int last = int(split.size()) - 1;
+                            while (last > 0 && split[last] == 0) --last;
+                            split[last] += nr - nunit*unit;
                         } else {
                             int ffn_granularity = std::max<int>(16, ggml_blck_size(layer.ffn_down_shexp->type));
                             {
@@ -8515,32 +8543,6 @@ bool create_tensors_helper::create_tensors() {
                             }
                             split = create_split(layer.ffn_down_shexp->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_shexp), model.split_vram_reserve_factor,
                                 model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
-                            bool ok = true;
-                            if (!ffn_split.empty()) {
-                                ok = split.size() == ffn_split.size();
-                                if (ok) {
-                                    for (int j = 0; j < int(ffn_split.size()); ++j) {
-                                        if ((split[j] == 0 && ffn_split[j] > 0) || (split[j] > 0 && ffn_split[j] == 0)) {
-                                            ok = false; break;
-                                        }
-                                    }
-                                }
-                            }
-                            if (!ok) {
-                                fprintf(stderr, "=== exp/shexp mismatch in layer %d\n", il);
-                                fprintf(stderr, "    experts:"); for (auto& s : ffn_split) fprintf(stderr, " %d", s); fprintf(stderr, "\n");
-                                fprintf(stderr, " sh_experts:"); for (auto& s : split    ) fprintf(stderr, " %d", s); fprintf(stderr, "\n");
-                                std::vector<float> aux(ffn_split.size());
-                                float sum = 0;
-                                for (int j = 0; j < int(ffn_split.size()); ++j) {
-                                    sum += ffn_split[j];
-                                    aux[j] = sum;
-                                }
-                                for (auto& s : aux) s /= sum;
-                                split = create_split(layer.ffn_down_shexp->ne[0], ffn_granularity, aux, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_shexp), model.split_vram_reserve_factor,
-                                    model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
-                                fprintf(stderr, "        new:"); for (auto& s : split    ) fprintf(stderr, " %d", s); fprintf(stderr, "\n");
-                            }
                         }
                     }
                     prepare_split_tensors(0, ctx_split, layer.ffn_down_shexp, layer.split_ffn_down_shexp, split, mem_used);
