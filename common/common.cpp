@@ -3458,7 +3458,7 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         const std::regex regex{ R"([,/]+)" };
         std::sregex_token_iterator it{ arg_next.begin(), arg_next.end(), regex, -1 };
         std::vector<std::string> split_arg{ it, {} };
-        if (split_arg.size() >= llama_max_devices()) {
+        if (split_arg.size() > llama_max_devices()) {
             invalid_param = true;
             return true;
         }
