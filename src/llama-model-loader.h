@@ -84,7 +84,7 @@ struct llama_model_loader {
 
     // Holds information on a model weight
     struct llama_tensor_weight {
-        uint16_t  idx; // source file index
+        uint16_t  idx; // source split id; resolved to a files[] index via split_to_file_idx
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;

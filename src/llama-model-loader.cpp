@@ -1527,8 +1527,10 @@ void llama_model_loader::read_scale(const llama_tensor_weight & scale, float * d
         throw std::runtime_error(format("%s: tensor '%s' has type %s, which cannot be read as a scale", __func__, ggml_get_name(scale.tensor), ggml_type_name(scale.tensor->type)));
     }
     std::vector<uint8_t> raw(ggml_nbytes(scale.tensor));
-    files.at(scale.idx)->seek(scale.offs, SEEK_SET);
-    files.at(scale.idx)->read_raw(raw.data(), raw.size());
+    // scale.idx is the split number; files[] is indexed by the compacted file order
+    const size_t file_idx = split_to_file_idx.at(scale.idx);
+    files.at(file_idx)->seek(scale.offs, SEEK_SET);
+    files.at(file_idx)->read_raw(raw.data(), raw.size());
     if (to_float) {
         to_float(raw.data(), dst, ggml_nelements(scale.tensor));
     } else {

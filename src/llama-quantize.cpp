@@ -2701,9 +2701,14 @@ QuantizationDone:;
             if (!written) fout.write((const char *) new_data, new_size);
             zeros(fout, GGML_PAD(new_size, align) - new_size);
             if (const auto * is = plan[i].input_scale) {
+                // is->idx is the split number; ml.files[] is indexed by the compacted file order
+                const auto it = ml.split_to_file_idx.find(is->idx);
+                if (it == ml.split_to_file_idx.end() || it->second >= ml.files.size()) {
+                    throw std::runtime_error(format("input scale of tensor '%s' is in split %d, which was not loaded", name.c_str(), (int) is->idx));
+                }
                 std::vector<uint8_t> data(ggml_nbytes(is->tensor));
-                ml.files.at(is->idx)->seek(is->offs, SEEK_SET);
-                ml.files.at(is->idx)->read_raw(data.data(), data.size());
+                ml.files.at(it->second)->seek(is->offs, SEEK_SET);
+                ml.files.at(it->second)->read_raw(data.data(), data.size());
                 fout.write((const char *) data.data(), data.size());
                 zeros(fout, GGML_PAD(data.size(), align) - data.size());
             }
@@ -2977,7 +2982,11 @@ static void estimate_imatrix_internal(const std::string & fname_inp,
         }
 
         if (ml.use_mmap) {
-            ml.mappings.at(weight->idx)->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
+            // weight->idx is the split number; ml.mappings[] is indexed by the compacted file order
+            auto it = ml.split_to_file_idx.find(weight->idx);
+            if (it != ml.split_to_file_idx.end() && it->second < ml.mappings.size() && ml.mappings[it->second]) {
+                ml.mappings[it->second]->unmap_fragment(weight->offs, weight->offs + ggml_nbytes(tensor));
+            }
         }
     }
 
