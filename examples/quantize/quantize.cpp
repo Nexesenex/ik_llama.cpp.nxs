@@ -209,7 +209,7 @@ static void usage(const char * executable, int exit_code = 1) {
     printf("      --ffn-up-type ggml_type: use this ggml_type for the ffn_up tensor.\n\n");
     printf("  --keep-split: will generate quantized model in the same shards as input\n");
     printf("  --partial-requant: quantize only missing split files in the split quantized .gguf destination directory\n");
-    printf("  --skip-missing-splits: tolerate split files missing in the source model (they are expected to already exist quantized in the destination). Output split files keep the original shard numbering\n");
+    printf("  --skip-missing-splits: tolerate split files missing in the source model (they are expected to already exist quantized in the destination). Output split files keep the original shard numbering (requires --keep-split; with --split-max-tensors only allowed together with --virtual-map)\n");
     printf("  --analytical-imatrix output_file: Compute an estimate of the imatrix and store it in output_file. If an input imatrix is provided, it will be combined with the estimate. Nothing else happens when this option is specified\n");
     printf("  --estimate-imatrix: Use an estimated imatrix for quantization, possibly combining with the input imatrix (if specified)\n");
     printf("  --individual-tensors LIST: Comma-separated list of split IDs (integers >= 2). Requires --keep-split to be set. Example: --individual-tensors 2,5,1094 will produce tensor_ids = {1,4,1093}.\n\n");
@@ -954,6 +954,17 @@ int main(int argc, char ** argv) {
     // (one tensor per shard): each shard file is (re)quantized only if it does not already exist.
     if (params.partial_requant && params.split_max_tensors > 1) {
         fprintf(stderr, "%s: --partial-requant is only supported with --split-max-tensors 1\n", argv[0]);
+        usage(argv[0]);
+    }
+
+    // --skip-missing-splits keeps the tensors of the remaining source shards under their
+    // original shard numbers, which needs --keep-split (source shard index) or --virtual-map
+    // (the reference model supplies the complete tensor list). --split-max-tensors instead
+    // re-partitions the loaded tensors positionally, so a missing source split shifts every
+    // later tensor to a different shard: with --partial-requant the existing destination shard
+    // of the missing split would make the run skip the shifted tensors, leaving them stale.
+    if (params.skip_missing_splits && params.split_max_tensors > 0 && !params.virtual_map) {
+        fprintf(stderr, "%s: --skip-missing-splits cannot be combined with --split-max-tensors (use --keep-split or --virtual-map)\n", argv[0]);
         usage(argv[0]);
     }
 
