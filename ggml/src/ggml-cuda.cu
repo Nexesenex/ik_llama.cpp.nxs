@@ -710,6 +710,7 @@ static std::condition_variable ggml_cuda_lock_cv;
 //static std::atomic<int> ggml_cuda_lock_counter;
 static int ggml_cuda_lock_counter = 0;
 static bool ggml_cuda_cslq_set_by_api = false; // CUDA_SCALE_LAUNCH_QUEUES was set via ggml_backend_cuda_set_cslq()
+static std::string ggml_cuda_cslq_internal_value; // env value installed by the buffer-type default (empty if none)
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device, const void * model) :
     device(device), name(GGML_CUDA_NAME + std::to_string(device)), model(model) {
@@ -1394,6 +1395,21 @@ GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     static bool ggml_backend_cuda_buffer_type_initialized = false;
 
     if (!ggml_backend_cuda_buffer_type_initialized) {
+
+        // CUDA_SCALE_LAUNCH_QUEUES controls the CUDA command buffer size and improves
+        // multi-GPU pipeline parallelism (LCPP PR 19042). Keep the fork's 2x default,
+        // but let an externally set env var or -cuda cslq=X take precedence.
+        if (getenv("CUDA_SCALE_LAUNCH_QUEUES") == nullptr) {
+#ifdef _WIN32
+            _putenv_s("CUDA_SCALE_LAUNCH_QUEUES", "2x");
+#else
+            setenv("CUDA_SCALE_LAUNCH_QUEUES", "2x", 0);
+#endif
+            ggml_cuda_cslq_internal_value = "2x";
+            GGML_CUDA_LOG_WARN("==================================================================================\n");
+            GGML_CUDA_LOG_WARN("CUDA_SCALE_LAUNCH_QUEUES=2x EnVar has been enabled for increased Multi-GPUs perfs.\n");
+            GGML_CUDA_LOG_WARN("==================================================================================\n");
+        }
 
         for (int i = 0; i < GGML_CUDA_MAX_DEVICES; i++) {
             ggml_backend_cuda_buffer_types[i] = {
@@ -7940,8 +7956,9 @@ GGML_CALL void ggml_backend_cuda_set_cslq(const char * cslq) {
     }
 
     // An externally set environment variable keeps precedence over -cuda cslq.
+    // The exception is the internal 2x default above, which the user is allowed to override.
     const char * existing = getenv("CUDA_SCALE_LAUNCH_QUEUES");
-    if (!ggml_cuda_cslq_set_by_api && existing != nullptr) {
+    if (!ggml_cuda_cslq_set_by_api && existing != nullptr && ggml_cuda_cslq_internal_value != existing) {
         GGML_CUDA_LOG_INFO("%s: CUDA_SCALE_LAUNCH_QUEUES is already set, keeping '%s' (ignoring '%s')\n",
                            __func__, existing, cslq);
         return;
@@ -7955,5 +7972,6 @@ GGML_CALL void ggml_backend_cuda_set_cslq(const char * cslq) {
     setenv("CUDA_SCALE_LAUNCH_QUEUES", val.c_str(), 1);
 #endif
     ggml_cuda_cslq_set_by_api = true;
+    ggml_cuda_cslq_internal_value.clear();
     GGML_CUDA_LOG_INFO("%s: CUDA_SCALE_LAUNCH_QUEUES=%s (from '%s')\n", __func__, val.c_str(), cslq);
 }
