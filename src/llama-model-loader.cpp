@@ -888,11 +888,18 @@ void llama_model_loader::override_tensor_from_file(const char * tensor_name, con
                 __func__, tensor_name, donor_path.c_str()));
     }
 
-    // Donor files are appended to `files` before init_mappings(), so the file
-    // index is also the split index used by llama_tensor_weight::idx.
-    const uint16_t donor_idx = (uint16_t) files.size();
+    // Donor files are appended to `files` before init_mappings(), so the weight
+    // can use the new file index.  weight->idx is a split id resolved through
+    // split_to_file_idx, so register a donor id that does not collide with a
+    // real split id or another donor (sparse loads compact files[]).
+    const uint16_t file_idx = (uint16_t) files.size();
+    uint16_t donor_idx = file_idx;
+    while (split_to_file_idx.find(donor_idx) != split_to_file_idx.end()) {
+        ++donor_idx;
+    }
     files.emplace_back(std::move(donor_file));
     contexts.emplace_back(donor_ctx);
+    split_to_file_idx[donor_idx] = file_idx;
 
     bool replaced = false;
     for (auto & w : weights) {
