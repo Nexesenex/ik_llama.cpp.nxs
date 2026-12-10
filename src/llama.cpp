@@ -5750,12 +5750,28 @@ static bool llm_load_tensors(
 
     if (split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || split_mode == LLAMA_SPLIT_MODE_ATTN) {
         const bool unsupported_gemma_split = model.arch == LLM_ARCH_GEMMA4 && hparams.n_embd_per_layer > 0;
+        // RICURSIVE and MUSE_GLIMMER defer each layer's post-norm + residual into the next
+        // layer's shard loop (post_norm_data). Host layers never run that loop, and without
+        // flash attention the split weights are not consumed either, so the deferral chain
+        // breaks unless every layer is on a device and FA is on. --fit offloads every layer
+        // (it just lowers n_gpu_layers to 999 below), so it is exempt unless it was disabled.
+        const bool fit_offloads_all = fit && ml.tensor_buft_overrides == nullptr && ml.ncmoe == 0;
+        const bool unsupported_pnd_split =
+            (model.arch == LLM_ARCH_RICURSIVE || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
+            (!flash_attn || (!fit_offloads_all && n_gpu_layers < (int) hparams.n_layer));
 
         if (unsupported_gemma_split) {
             LLAMA_LOG_WARN("\n=========================================================\n");
             LLAMA_LOG_WARN("Split mode 'tensor_parallel' is not supported for %s\n",
                     (model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT) ? "Gemma 4 MTP assistant"
                                                       : "this Gemma4 variant");
+            LLAMA_LOG_WARN("  => changing split mode to 'layer'\n");
+            LLAMA_LOG_WARN("===========================================================\n\n");
+            split_mode = LLAMA_SPLIT_MODE_LAYER;
+        } else if (unsupported_pnd_split) {
+            LLAMA_LOG_WARN("\n=========================================================\n");
+            LLAMA_LOG_WARN("Split mode 'tensor_parallel' requires all layers on the GPU and flash attention for %s\n",
+                    model.arch == LLM_ARCH_RICURSIVE ? "Ripple" : "Muse-Glimmer");
             LLAMA_LOG_WARN("  => changing split mode to 'layer'\n");
             LLAMA_LOG_WARN("===========================================================\n\n");
             split_mode = LLAMA_SPLIT_MODE_LAYER;
