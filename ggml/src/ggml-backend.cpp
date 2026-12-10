@@ -30,6 +30,9 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 #endif
 
 #define IK_PRINT_TIMING 0
@@ -764,6 +767,20 @@ GGML_CALL void ggml_backend_cpu_get_memory(size_t * free_mem, size_t * total_mem
     GlobalMemoryStatusEx(&status);
     *total_mem = status.ullTotalPhys;
     *free_mem = status.ullAvailPhys;
+#elif defined(__APPLE__)
+    // macOS does not define _SC_AVPHYS_PAGES; use the VM statistics instead.
+    const long total_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size   = sysconf(_SC_PAGE_SIZE);
+    vm_statistics64_data_t vmstat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (total_pages > 0 && page_size > 0 &&
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vmstat, &count) == KERN_SUCCESS) {
+        *total_mem = (size_t)total_pages * (size_t)page_size;
+        *free_mem  = (size_t)vmstat.free_count * (size_t)page_size;
+    } else {
+        *total_mem = 0;
+        *free_mem  = 0;
+    }
 #else
     long total_pages = sysconf(_SC_PHYS_PAGES);
     long free_pages  = sysconf(_SC_AVPHYS_PAGES);
