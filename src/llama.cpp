@@ -2021,7 +2021,7 @@ static bool llama_kv_cache_init(
 
             const bool qsa = has_qwen4exp_indexer && hparams.is_qsa(i);
             if (qsa || (has_nemochonk_indexer && hparams.indexer_is_full[i])) {
-                ggml_tensor * idxk = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, cache.rows(i));
+                ggml_tensor * idxk = ggml_new_tensor_2d(qsa ? ctx_whole : ctx, idx_type_k, hparams.indexer_head_size, cache.rows(i));
                 ggml_format_name(idxk, "cache_kr_l%d", i);
                 cache.kr_l[i] = idxk;
             }
@@ -2030,9 +2030,11 @@ static bool llama_kv_cache_init(
 
                 // Concurrent sequences may share cells but fork inside a block, so each
                 // sequence needs its own pooled blocks. The single-sequence layout is unchanged.
+                // Allocated in ctx_whole like the raw keys: the indexer pooling/attention ops
+                // cannot run on a split-buffer tensor.
                 const uint32_t pool_rows = cparams.n_seq_max > 1
                         ? GGML_PAD((cache.rows(i)/ratio + 1)*cparams.n_seq_max, 32) : (cache.rows(i) + ratio - 1)/ratio;
-                ggml_tensor * idxp = ggml_new_tensor_2d(ctx, idx_type_k, hparams.indexer_head_size, pool_rows);
+                ggml_tensor * idxp = ggml_new_tensor_2d(ctx_whole, idx_type_k, hparams.indexer_head_size, pool_rows);
                 ggml_format_name(idxp, "cache_kp_l%d", i);
                 cache.kp_l[i] = idxp;
             }
