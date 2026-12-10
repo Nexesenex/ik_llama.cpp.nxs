@@ -5282,7 +5282,7 @@ static uint32_t llama_qsa_spare(const llama_model & model, uint32_t n_ctx, int32
 
 static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_loader & ml, const llama_model & model,
         ggml_type cache_type_k, ggml_type cache_type_v, ggml_type idx_type_k, uint32_t max_ctx_size, int mla_attn, int n_seq_max, int n_ubatch,
-        int amb, int worst_case_tokens, bool flash_attn, bool swa_compress,
+        int amb, int worst_case_tokens, bool flash_attn, bool swa_compress, bool offload_kqv,
         std::vector<expert_tensors> & experts) {
     // mirror llama_init_from_model: cparams.n_ctx is padded for kv_self.n, so the
     // load-time estimate must use the same padded size, otherwise it undercounts
@@ -5560,7 +5560,11 @@ static std::pair<std::vector<double>, double> get_layer_sizes(const llama_model_
         max_compute = std::max(max_compute, compute[il]);
         tot_model += result[il];
         tot_cache += kv_size;
-        result[il] += kv_size;
+        // A host-resident KV cache (-nkvo) must not inflate the GPU layer sizes
+        // used by the fit and by the explicit -ts fail-fast.
+        if (offload_kqv) {
+            result[il] += kv_size;
+        }
     }
     const bool all_logits = llm_arch_requires_all_graph_output_rows(model.arch) ||
         (model.mtp && (model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE || model.arch == LLM_ARCH_OPENPANGU));
@@ -5710,6 +5714,7 @@ static bool llm_load_tensors(
         int worst_case_tokens,
         bool flash_attn,
         bool swa_compress,
+        bool offload_kqv,
         bool moe_cache_async,
         bool use_mlock,
         bool validate_quants,
@@ -5960,7 +5965,7 @@ static bool llm_load_tensors(
     if (device_count > 0 && !model.devices.empty()) {
         std::vector<expert_tensors> experts;
         auto [layer_sizes, max_compute] = get_layer_sizes(ml, model, cache_type_k, cache_type_v, idx_type_k, max_ctx_size, mla_attn, n_seq_max, n_ubatch,
-                amb, worst_case_tokens, flash_attn, swa_compress, experts);
+                amb, worst_case_tokens, flash_attn, swa_compress, offload_kqv, experts);
         size_t required_mem = 0;
         for (int i = 0; i <= n_layer; ++i) {
             required_mem += layer_sizes[i];
@@ -5980,7 +5985,7 @@ static bool llm_load_tensors(
                 LLAMA_LOG_WARN("Free memory %zu MiB on device %d is less the required compute buffer size %g MiB\n", device_mem[id]/(1024*1024), model.devices[id], max_compute/(1024*1024));
             }
         }
-        LLAMA_LOG_INFO("Memory required for model tensors + cache: %.f MiB\n", required_mem/(1024.*1024.));
+        LLAMA_LOG_INFO("Memory required on GPU for model tensors + cache: %.f MiB\n", required_mem/(1024.*1024.));
         LLAMA_LOG_INFO("Memory available on all devices - compute: %.f MiB\n", available_mem/(1024.*1024.));
         // required_mem above covers every layer, including the ones kept on the CPU by a
         // partial -ngl, while available_mem only covers VRAM. The split places just the
@@ -7030,6 +7035,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             params.worst_graph_tokens,
             params.flash_attn,
             params.swa_compress,
+            params.offload_kqv,
             params.moe_cache_async,
             params.use_mlock,
             params.validate_quants,
@@ -11267,6 +11273,7 @@ struct llama_model_params llama_model_default_params() {
         /*.token_embd_path             =*/ nullptr,
         /*.output_weight_path          =*/ nullptr,
         /*.tensor_split_strict         =*/ false,
+        /*.offload_kqv                 =*/ true,
     };
 
 #ifdef GGML_USE_METAL

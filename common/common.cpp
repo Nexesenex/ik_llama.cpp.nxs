@@ -6887,6 +6887,7 @@ struct llama_model_params common_model_params_to_llama(const gpt_params & params
     mparams.n_v_first       = params.n_v_first;
     mparams.n_v_last        = params.n_v_last;
     mparams.max_ctx_size    = params.n_ctx;
+    mparams.offload_kqv     = !params.no_kv_offload;
     mparams.n_seq_max       = params.n_parallel;
     mparams.n_ubatch        = get_batch_ubatch(params).second;
     mparams.amb             = params.attn_max_batch;

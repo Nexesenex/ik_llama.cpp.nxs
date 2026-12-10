@@ -1192,6 +1192,7 @@ struct cmd_params_instance {
         mparams.fit_margin = fit_margin;
         mparams.type_k = type_k;
         mparams.type_v = type_v;
+        mparams.offload_kqv = !no_kv_offload;
         mparams.split_adjust_step_frequency = split_adjust_step_frequency;
         if (fit) {
             mparams.max_ctx_size = n_prompt + n_gen;
@@ -1225,6 +1226,7 @@ struct cmd_params_instance {
                          attn_max_batch == other.attn_max_batch)) &&
                max_gpu_per_split == other.max_gpu_per_split &&
                n_cpu_moe == other.n_cpu_moe &&
+               no_kv_offload == other.no_kv_offload &&
                split_adjust_step_frequency == other.split_adjust_step_frequency &&
                tensor_split == other.tensor_split;
     }

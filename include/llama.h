@@ -517,6 +517,11 @@ extern "C" {
         // sum to the number of assigned layer buckets (repeating layers +
         // output bucket; token_embd is never assigned).
         bool tensor_split_strict; // interpret -ts values as layer counts, not ratios (default: false)
+
+        // Must match llama_context_params::offload_kqv. Load-time memory
+        // planning (fit, -ts fail-fast) must not count a host-resident KV
+        // cache as VRAM. The context parameter remains authoritative.
+        bool offload_kqv; // whether the KV cache will be offloaded to the GPU (default: true)
     };
 
     enum llama_moe_cache_policy {
