@@ -4600,8 +4600,12 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         }
         CUDA_CHECK_OOM(cudaGetLastError());
 
+        // IQ3_KS_R16 has no _id kernel instantiation (its 16-row band layout is only
+        // handled by the legacy mul_mat_q kernels), so the fused down projection
+        // falls back to the regular, non-fused dispatch like the NT types do.
         if (next && !hada && next->op == GGML_OP_MUL_MAT_ID && ggml_is_quantized(next->src[0]->type) &&
-            next->src[0]->type != GGML_TYPE_IQ4_NT && next->src[0]->type != GGML_TYPE_IQ3_NT && ggml_cuda_should_use_mmq(next->src[0]->type, cc, src1->ne[2])) {
+            next->src[0]->type != GGML_TYPE_IQ4_NT && next->src[0]->type != GGML_TYPE_IQ3_NT &&
+            next->src[0]->type != GGML_TYPE_IQ3_KS_R16 && ggml_cuda_should_use_mmq(next->src[0]->type, cc, src1->ne[2])) {
             // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in next->data
             // are not written by the mmq kernel; zero them so they contribute 0 after the weight multiply.
             CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));

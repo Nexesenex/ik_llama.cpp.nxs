@@ -391,6 +391,13 @@ void compute_row_ids(const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst,
     CUDA_CHECK_OOM(cudaGetLastError());
 }
 
+// Implemented in mmq.cu; used when a type has no stream-k ID kernel instantiation.
+void ggml_cuda_op_mul_mat_q(
+    ggml_backend_cuda_context & ctx,
+    const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+    const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+    const int64_t src1_padded_row_size, cudaStream_t stream);
+
 void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         const ggml_tensor * ids_tensor, ggml_tensor * dst, char * ids_data, char * src1_quantized_data) {
     GGML_ASSERT(       src1->type == GGML_TYPE_F32);
@@ -454,6 +461,16 @@ void ggml_cuda_mul_mat_q_id(ggml_backend_cuda_context & ctx, const ggml_tensor *
             quantize_mmq_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, ne11, 1, ne10_padded, src0->type, stream);
             CUDA_CHECK_OOM(cudaGetLastError());
             src1_quantized_data = src1_q8_1.get();
+        }
+
+        // The stream-k ID kernels have no IQ3_KS_R16 instantiation: its 16-row band
+        // layout is only handled by the legacy mul_mat_q kernels. Fall back to the
+        // legacy dispatch instead of aborting; this also covers the per-expert row
+        // views that call this function without ids.
+        if (src0->type == GGML_TYPE_IQ3_KS_R16) {
+            ggml_cuda_op_mul_mat_q(ctx, src0, src1, dst, src0_d, nullptr, src1_quantized_data, dst_d,
+                    0, src0->ne[1], src1->ne[1], ne10_padded, stream);
+            return;
         }
 
         const int64_t s12 = ne11*ne10_padded * sizeof(block_q8_1)/(QK8_1*sizeof(int));
