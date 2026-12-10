@@ -430,6 +430,32 @@ static __device__ float dequantize_q6_1_elem(const block_q6_1 * x, int ib, int i
     return ((float)(low | (high << 4))) * d + m;
 }
 
+// Pack the 32 per-lane 6-bit codes of one q6_1 block. Every output byte is written by a
+// single lane: a qs byte holds one lane's low nibble and the high nibble of the lane 16
+// positions further along, while a qh byte holds the 2-bit high parts of four lanes. The
+// earlier per-lane read-modify-write packing raced between lanes sharing a byte (and read
+// the uninitialized destination).
+static __device__ __forceinline__ void store_q6_1_block(
+        block_q6_1 * __restrict__ z, int ib, uint8_t quant, float d, float m) {
+    const uint32_t lane = threadIdx.x % WARP_SIZE;
+
+    const uint8_t qs_hi = (uint8_t) __shfl_sync(0xFFFFFFFFu, (int) quant, 16 + (lane & 15));
+    if (lane < 16) {
+        z[ib].qs[lane] = (uint8_t) ((quant & 0x0f) | ((qs_hi & 0x0f) << 4));
+    }
+
+    const uint8_t h1 = (uint8_t) __shfl_sync(0xFFFFFFFFu, (int) quant, (lane & 7) +  8);
+    const uint8_t h2 = (uint8_t) __shfl_sync(0xFFFFFFFFu, (int) quant, (lane & 7) + 16);
+    const uint8_t h3 = (uint8_t) __shfl_sync(0xFFFFFFFFu, (int) quant, (lane & 7) + 24);
+    if (lane < 8) {
+        z[ib].qh[lane] = (uint8_t) ((quant >> 4) | ((h2 >> 4) << 2) | ((h1 >> 4) << 4) | ((h3 >> 4) << 6));
+    }
+
+    if (lane == 0) {
+        z[ib].dm = __floats2half2_rn(d, m);
+    }
+}
+
 template <int block_size>
 static __global__ void k_add_same_q6_1(int nelem, const block_q6_1 * x, const float * y, block_q6_1 * z) {
     int i = blockIdx.x*block_size + threadIdx.x;
@@ -441,26 +467,9 @@ static __global__ void k_add_same_q6_1(int nelem, const block_q6_1 * x, const fl
     float block_min = -warp_reduce_max(-sum);
     float d = (block_max - block_min) / 63.0f;
     float id = d > 0 ? 1.0f/d : 1.0f;
-    int p = iq % 16; // qs byte p holds elements p (low nibble) and p+16 (high nibble)
-    int in_pair = (iq >> 4) & 1;
     int tmp = (int)roundf((sum - block_min) * id);
     uint8_t quant = (uint8_t)(tmp < 0 ? 0 : (tmp > 63 ? 63 : tmp));
-    if (in_pair == 0) {
-        z[ib].qs[p] = (z[ib].qs[p] & 0xf0) | (quant & 0x0f);
-    } else {
-        z[ib].qs[p] = (z[ib].qs[p] & 0x0f) | ((quant & 0x0f) << 4);
-    }
-    uint8_t high = quant >> 4;
-    int qh_idx = p % 8;
-    int h_shift = 4 * (p / 8);
-    if (in_pair == 0) {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0x3 << h_shift))) | ((high & 0x3) << h_shift);
-    } else {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0xc << h_shift))) | ((high & 0x3) << (h_shift + 2));
-    }
-    if (threadIdx.x % WARP_SIZE == 0) {
-        z[ib].dm = __floats2half2_rn(d, block_min);
-    }
+    store_q6_1_block(z, ib, quant, d, block_min);
 }
 
 template <int block_size, typename src1_t>
@@ -474,26 +483,9 @@ static __global__ void k_add_q6_1_x_q6_1(int nelem, const block_q6_1 * x, const 
     float block_min = -warp_reduce_max(-sum);
     float d = (block_max - block_min) / 63.0f;
     float id = d > 0 ? 1.0f/d : 1.0f;
-    int p = iq % 16; // qs byte p holds elements p (low nibble) and p+16 (high nibble)
-    int in_pair = (iq >> 4) & 1;
     int tmp = (int)roundf((sum - block_min) * id);
     uint8_t quant = (uint8_t)(tmp < 0 ? 0 : (tmp > 63 ? 63 : tmp));
-    if (in_pair == 0) {
-        z[ib].qs[p] = (z[ib].qs[p] & 0xf0) | (quant & 0x0f);
-    } else {
-        z[ib].qs[p] = (z[ib].qs[p] & 0x0f) | ((quant & 0x0f) << 4);
-    }
-    uint8_t high = quant >> 4;
-    int qh_idx = p % 8;
-    int h_shift = 4 * (p / 8);
-    if (in_pair == 0) {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0x3 << h_shift))) | ((high & 0x3) << h_shift);
-    } else {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0xc << h_shift))) | ((high & 0x3) << (h_shift + 2));
-    }
-    if (threadIdx.x % WARP_SIZE == 0) {
-        z[ib].dm = __floats2half2_rn(d, block_min);
-    }
+    store_q6_1_block(z, ib, quant, d, block_min);
 }
 
 template <int block_size>
@@ -507,26 +499,9 @@ static __global__ void k_add_q6_1_q6_1_q6_1(int nelem, const block_q6_1 * x, con
     float block_min = -warp_reduce_max(-sum);
     float d = (block_max - block_min) / 63.0f;
     float id = d > 0 ? 1.0f/d : 1.0f;
-    int p = iq % 16; // qs byte p holds elements p (low nibble) and p+16 (high nibble)
-    int in_pair = (iq >> 4) & 1;
     int tmp = (int)roundf((sum - block_min) * id);
     uint8_t quant = (uint8_t)(tmp < 0 ? 0 : (tmp > 63 ? 63 : tmp));
-    if (in_pair == 0) {
-        z[ib].qs[p] = (z[ib].qs[p] & 0xf0) | (quant & 0x0f);
-    } else {
-        z[ib].qs[p] = (z[ib].qs[p] & 0x0f) | ((quant & 0x0f) << 4);
-    }
-    uint8_t high = quant >> 4;
-    int qh_idx = p % 8;
-    int h_shift = 4 * (p / 8);
-    if (in_pair == 0) {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0x3 << h_shift))) | ((high & 0x3) << h_shift);
-    } else {
-        z[ib].qh[qh_idx] = (z[ib].qh[qh_idx] & ~((uint8_t)(0xc << h_shift))) | ((high & 0x3) << (h_shift + 2));
-    }
-    if (threadIdx.x % WARP_SIZE == 0) {
-        z[ib].dm = __floats2half2_rn(d, block_min);
-    }
+    store_q6_1_block(z, ib, quant, d, block_min);
 }
 
 template <int block_size>
