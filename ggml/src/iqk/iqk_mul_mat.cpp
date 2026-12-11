@@ -3459,6 +3459,9 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             }
                             int nextra = 0;
                             auto extra_sorted = sorted + group_size*nneed;
+                            // the partial tail block starts right after the last full block: its
+                            // cells carry the h_boost mark (t visible cells plus r-1-t spare cells,
+                            // for r-1 total). Append all of them, including the first one.
                             for (int j = (first_visible + nhave)*group_size; j < n_kv && nextra < group_size - 1; ++j) {
                                 if (frow[j] == h_boost) extra_sorted[nextra++] = j;
                             }
@@ -3650,6 +3653,8 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             //std::nth_element is slightly faster than std::partial_sort. Leaving it here commented out so we remember we tried.
                             //std::partial_sort(aux, aux + nneed, aux + std::min<int>(k->ne[1], nhave+1), [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
                             std::nth_element(aux, aux + nneed, aux + nhave, [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r] || (score[l] == score[r] && l < r); });
+                            // first_visible is in block units here, so aux[] already carries the
+                            // block offset; adding first_visible again would shift the expansion.
                             for (int j = 0; j < nneed; ++j) {
                                 for (int k = 0; k < group_size; ++k) sorted[group_size*j + k] = group_size*aux[j] + k;
                             }
