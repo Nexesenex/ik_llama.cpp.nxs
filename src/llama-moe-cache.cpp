@@ -731,6 +731,30 @@ struct llama_moe_cache::impl {
                         bindings[l.host_up] = { il, parent_ip, cached_up };
                         bindings[l.host_gate] = { il, parent_ip, cached_gate };
                     }
+                    // layer_experts() appends the exact-columns view and the
+                    // exact values after the physical weights: up/gate storage
+                    // first, then down.  They own separate banks, so bind them
+                    // as the general branch below does.  Without these entries
+                    // get_experts() cannot resolve the columns at graph build
+                    // and a looped visit sharing this owner's entries trips the
+                    // binding assertion.
+                    size_t nt_part = l.host_down ? 2 : 1;
+                    for (ggml_tensor * w : { l.host_up_gate_storage, l.host_down }) {
+                        if (!w || !model.nt_exact_cols(w)) continue;
+                        GGML_ASSERT(nt_part + 1 < l.experts.size());
+                        ggml_tensor * cols = l.experts[nt_part];
+                        ggml_tensor * vals = l.experts[nt_part + 1];
+                        bindings[cols] = { il, (int32_t) nt_part, cached_range((int32_t) nt_part, cols) };
+                        if (is_nt_cols_view(cols)) {
+                            ggml_tensor * bank = g.banks[nt_part];
+                            ggml_tensor * cached_2d = ggml_view_2d(d.ctx.get(), bank, bank->ne[0],
+                                    g.n_slots + g.zero_slots, bank->nb[2], 0);
+                            ggml_format_name(cached_2d, "moe_cache.%s", cols->name);
+                            bindings[cols->view_src] = { il, (int32_t) nt_part, cached_2d };
+                        }
+                        bindings[vals] = { il, (int32_t) nt_part + 1, cached_range((int32_t) nt_part + 1, vals) };
+                        nt_part += 2;
+                    }
                 } else {
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         ggml_tensor * cached = cached_range((int32_t) ip, l.experts[ip]);
