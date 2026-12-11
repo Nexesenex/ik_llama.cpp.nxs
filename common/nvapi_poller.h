@@ -10,12 +10,15 @@
 
 // NVAPI-based GPU poller that forces high P-states via driver-level queries.
 // Much more aggressive than CUDA events — mirrors what GPU Shark does.
-// The burst covers every query path exposed by the bundled NVAPI header set:
-// clocks/P-states/perf/thermal/memory/video/firmware/board/architecture/
-// virtualization/UUID/HDCP/OC, plus GPU info, VR-ready, licensable features,
-// sub-pipe count, logical GPU, ECC, display+scanout, board illumination,
-// display-driver info, and the NGX/DRS runtime-parameter read added by the
-// Sept 2026 NVAPI SDK refresh (commit b41741e).
+// The burst covers the GPU query paths a CUDA-only process would otherwise
+// leave dormant: clocks/P-states/perf/thermal/memory/video/firmware/board/
+// architecture/virtualization/UUID/HDCP/OC, plus GPU info, VR-ready, licensable
+// features, sub-pipe count, logical GPU, ECC, display+scanout, board
+// illumination, display-driver info, and the NGX/DRS runtime-parameter read
+// added by the Sept 2026 NVAPI SDK refresh (commit b41741e). The Oct 2026 R620
+// refresh adds no GPU query path (only the D3D12 raytracing shader-identifier
+// capture/replay pair and the DRS FLOAT setting type), so the burst is
+// unchanged by that update.
 // Only active during TG (controlled via start/stop).
 
 // Returns true if no physical NVIDIA GPU exceeds the given temperature limit
