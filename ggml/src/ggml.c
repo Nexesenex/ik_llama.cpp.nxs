@@ -17277,7 +17277,12 @@ static void ggml_compute_forward_add_exact_cols(const struct ggml_compute_params
         const int64_t r0 = b0*64, r1 = MIN(nr, b1*64);
         const int64_t i1 = c % ne1, i2 = (c/ne1) % ne2, i3 = c/(ne1*ne2);
         const int m = ids ? *(const int32_t *)((const char *)ids->data + i1*ids->nb[0] + i2*ids->nb[1]) : 0;
-        if (m < 0) continue;
+        // The lookup ids may come from a MoE cache map, whose leading sentinel
+        // row maps a dropped expert to a positive row index (n_expert for the
+        // host map, n_slots + zero_slots for the bank map).  mul_mat_id/add_id
+        // skip such out-of-range ids; skip them here too instead of reading
+        // the expert columns/values past their tensors.
+        if (m < 0 || m >= cols->ne[1]) continue;
         const int64_t ix1 = ids ? i1 % x->ne[1] : i1;
         const float   * xr = (const float *)((const char *)x->data + ix1*x->nb[1] + i2*x->nb[2] + i3*x->nb[3]);
         const int32_t * cm = (const int32_t *)((const char *)cols->data + m*cols->nb[1]);

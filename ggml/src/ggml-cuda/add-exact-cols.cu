@@ -6,13 +6,16 @@ template <> __device__ __forceinline__ float aec_to_float<nv_bfloat16>(nv_bfloat
 
 template <typename vt>
 static __global__ void k_add_exact_cols(float * __restrict__ dst, const char * __restrict__ x, const int32_t * __restrict__ cols,
-        const char * __restrict__ vals, const char * __restrict__ ids, int64_t nr, int k, int64_t x_ne1,
+        const char * __restrict__ vals, const char * __restrict__ ids, int64_t nr, int k, int64_t x_ne1, int cols_ne1,
         size_t x_nb1, size_t x_nb2, size_t d_nb1, size_t d_nb2, size_t ids_nb0, size_t ids_nb1, size_t vals_nb1, size_t vals_nb2) {
     const int64_t r = (int64_t)blockIdx.x*blockDim.x + threadIdx.x;
     if (r >= nr) return;
     const int i1 = blockIdx.y, i2 = blockIdx.z;
     const int m = ids ? *(const int32_t *)(ids + i1*ids_nb0 + i2*ids_nb1) : 0;
-    if (m < 0) return;
+    // Cache-map lookups map a dropped expert to a positive out-of-range row
+    // (see the sentinel row of the slot/share maps); mul_mat_id/add_id skip
+    // those, so do not read the columns/values here either.
+    if (m < 0 || m >= cols_ne1) return;
     const float * xr = (const float *)(x + (ids ? i1 % x_ne1 : i1)*x_nb1 + i2*x_nb2);
     const int32_t * cm = cols + m*k;
     const char * vm = vals + m*vals_nb2;
@@ -31,17 +34,18 @@ void ggml_cuda_op_add_exact_cols(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(dst->ne[3] == 1 && x->ne[3] == 1 && dst->ne[1] <= 65535 && dst->ne[2] <= 65535);
     const int64_t nr = dst->ne[0];
     const int k = (int)cols->ne[0];
+    const int cols_ne1 = (int)cols->ne[1];
     const dim3 block(128, 1, 1), grid((nr + 127)/128, dst->ne[1], dst->ne[2]);
     cudaStream_t stream = ctx.stream();
     const char * idsd = ids ? (const char *)ids->data : nullptr;
     const size_t ids_nb0 = ids ? ids->nb[0] : 0, ids_nb1 = ids ? ids->nb[1] : 0;
     if (vals->type == GGML_TYPE_BF16) {
         k_add_exact_cols<nv_bfloat16><<<grid, block, 0, stream>>>((float *)dst->data, (const char *)x->data, (const int32_t *)cols->data,
-                (const char *)vals->data, idsd, nr, k, x->ne[1], x->nb[1], x->nb[2], dst->nb[1], dst->nb[2], ids_nb0, ids_nb1, vals->nb[1], vals->nb[2]);
+                (const char *)vals->data, idsd, nr, k, x->ne[1], cols_ne1, x->nb[1], x->nb[2], dst->nb[1], dst->nb[2], ids_nb0, ids_nb1, vals->nb[1], vals->nb[2]);
     } else {
         GGML_ASSERT(vals->type == GGML_TYPE_F32);
         k_add_exact_cols<float><<<grid, block, 0, stream>>>((float *)dst->data, (const char *)x->data, (const int32_t *)cols->data,
-                (const char *)vals->data, idsd, nr, k, x->ne[1], x->nb[1], x->nb[2], dst->nb[1], dst->nb[2], ids_nb0, ids_nb1, vals->nb[1], vals->nb[2]);
+                (const char *)vals->data, idsd, nr, k, x->ne[1], cols_ne1, x->nb[1], x->nb[2], dst->nb[1], dst->nb[2], ids_nb0, ids_nb1, vals->nb[1], vals->nb[2]);
     }
 }
 
@@ -157,7 +161,7 @@ struct nt_moe_aec_args {
     const float * x; int64_t x_nb1, x_nb2; int x_ne1;
     const char * ids; size_t ids_nb0, ids_nb1;
     const int32_t * cols_g; const int32_t * cols_u; const char * vals_g; const char * vals_u; size_t vals_nb1, vals_nb2;
-    int n_ff, k, op; float limit, beta, beta_linear;
+    int n_ff, k, cols_ne1, op; float limit, beta, beta_linear;
 };
 
 template <typename vt>
@@ -167,7 +171,10 @@ static __global__ void k_moe_aec_act(const nt_moe_aec_args p) {
     const int i1 = blockIdx.y, i2 = blockIdx.z;
     const int m = *(const int32_t *)(p.ids + i1*p.ids_nb0 + i2*p.ids_nb1);
     float * d = p.dst + i1*p.d_nb1 + i2*p.d_nb2;
-    if (m < 0) { d[r] = 0.0f; return; }
+    // Cache-map lookups map a dropped expert to a positive out-of-range row
+    // (the sentinel row of the slot/share maps); mul_mat_id/add_id skip it, so
+    // do not index the exact columns/values with it here either.
+    if (m < 0 || m >= p.cols_ne1) { d[r] = 0.0f; return; }
     const float * xr = p.x + (i1 % p.x_ne1)*p.x_nb1 + i2*p.x_nb2;
     const int32_t * cg = p.cols_g + m*p.k, * cu = p.cols_u + m*p.k;
     const char * vg = p.vals_g + m*p.vals_nb2, * vu = p.vals_u + m*p.vals_nb2;
@@ -211,7 +218,7 @@ void ggml_cuda_moe_aec_act(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     p.ids = (const char *)ids->data; p.ids_nb0 = ids->nb[0]; p.ids_nb1 = ids->nb[1];
     p.cols_g = (const int32_t *)cg->data; p.cols_u = (const int32_t *)cu->data;
     p.vals_g = (const char *)vg->data; p.vals_u = (const char *)vu->data + half; p.vals_nb1 = vu->nb[1]; p.vals_nb2 = vu->nb[2];
-    p.n_ff = (int)n_ff; p.k = (int)cu->ne[0]; p.op = node->op_params[0];
+    p.n_ff = (int)n_ff; p.k = (int)cu->ne[0]; p.cols_ne1 = (int)cg->ne[1]; p.op = node->op_params[0];
     p.limit = *(const float *)(node->op_params + 1); p.beta = *(const float *)(node->op_params + 2); p.beta_linear = *(const float *)(node->op_params + 3);
     const dim3 block(128, 1, 1), grid((n_ff + 127)/128, node->ne[1], node->ne[2]);
     if (vu->type == GGML_TYPE_BF16) {
