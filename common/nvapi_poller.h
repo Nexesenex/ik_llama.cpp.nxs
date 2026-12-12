@@ -12,13 +12,21 @@
 // Much more aggressive than CUDA events — mirrors what GPU Shark does.
 // The burst covers the GPU query paths a CUDA-only process would otherwise
 // leave dormant: clocks/P-states/perf/thermal/memory/video/firmware/board/
-// architecture/virtualization/UUID/HDCP/OC, plus GPU info, VR-ready, licensable
-// features, sub-pipe count, logical GPU, ECC, display+scanout, board
-// illumination, display-driver info, and the NGX/DRS runtime-parameter read
-// added by the Sept 2026 NVAPI SDK refresh (commit b41741e). The Oct 2026 R620
-// refresh adds no GPU query path (only the D3D12 raytracing shader-identifier
-// capture/replay pair and the DRS FLOAT setting type), so the burst is
-// unchanged by that update.
+// architecture/virtualization/UUID/HDCP/OC, GPU info, VR-ready, licensable
+// features, sub-pipe count, logical GPU, ECC status/configuration/error
+// counters, display enumeration+scanout and connected-output/EDID/combination
+// reads, the full illumination device/zone inventory and control readback,
+// workstation feature state, display-driver info, and the NGX/DRS
+// runtime-parameter read added by the Sept 2026 NVAPI SDK refresh (commit
+// b41741e). A once-per-cycle system burst adds chipset, physical/logical GPU
+// topology, lid/dock and driver+branch version reads. The Oct 2026 R610 -> R620
+// header jump skipped the R615 release step, but R620 is cumulative and the old
+// headers already carried the R615 NGX session/runtime-parameter interfaces.
+// The R615 additions are those NGX entry points plus the D3D12 raytracing
+// shader-identifier capture/replay pair (all marked "since Release 615"); R620
+// completes the pair and adds the DRS FLOAT setting type. The poller already
+// uses the NGX read, the D3D12 pair needs a device/state object, and the DRS
+// type is not a query, so no GPU query path was lost by the jump.
 // Only active during TG (controlled via start/stop).
 
 // Returns true if no physical NVIDIA GPU exceeds the given temperature limit

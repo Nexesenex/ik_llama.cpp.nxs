@@ -198,7 +198,8 @@ static constexpr int NVAPI_POLLER_MAX_DISPLAYS = 16;
 // Display/scanout sub-burst: the display engine is the one driver path a pure
 // CUDA process never touches, so it stays dormant and unclocked. One display-id
 // enumeration feeds the per-display scanout/state queries; headless cards just
-// return NVAPI_NO_CONNECTOR_FOUND and cost one call.
+// return NVAPI_NO_CONNECTOR_FOUND and cost one call. A second, connected-only
+// enumeration (see nvapi_display_output_burst) feeds the output/EDID probes.
 static void nvapi_display_burst(NvPhysicalGpuHandle handle) {
     NvU32 count = 0;
     if (NvAPI_GPU_GetAllDisplayIds(handle, nullptr, &count) != NVAPI_OK || count == 0) {
@@ -238,6 +239,76 @@ static void nvapi_display_burst(NvPhysicalGpuHandle handle) {
         NvAPI_GPU_GetScanoutCompositionParameter(displayId,
                 NV_GPU_SCANOUT_COMPOSITION_PARAMETER_SCANOUT_INTENSITY_METHOD, &value, &container);
     }
+}
+
+// Connected-output sub-burst: GetAllDisplayIds covers every possible output and
+// feeds the scanout reads above, but only the connected list carries the
+// displayId -> outputId mapping used by the legacy output-type/EDID queries.
+// DPMST-aware: the list includes the MST sinks of a connected connector.
+static void nvapi_display_output_burst(NvPhysicalGpuHandle handle) {
+    NvU32 count = 0;
+    if (NvAPI_GPU_GetConnectedDisplayIds(handle, nullptr, &count, 0) != NVAPI_OK || count == 0) {
+        return;
+    }
+    NV_GPU_DISPLAYIDS displays[NVAPI_POLLER_MAX_DISPLAYS] = {};
+    if (count > NVAPI_POLLER_MAX_DISPLAYS) {
+        count = NVAPI_POLLER_MAX_DISPLAYS;
+    }
+    const NvAPI_Status status = NvAPI_GPU_GetConnectedDisplayIds(handle, displays, &count, 0);
+    if (status != NVAPI_OK && status != NVAPI_INSUFFICIENT_BUFFER) {
+        return;
+    }
+    if (count > NVAPI_POLLER_MAX_DISPLAYS) {
+        count = NVAPI_POLLER_MAX_DISPLAYS;
+    }
+
+    NvU32 outputsMask = 0;
+    for (NvU32 d = 0; d < count; ++d) {
+        NvPhysicalGpuHandle outputGpu = nullptr;
+        NvU32 outputId = 0;
+        if (NvAPI_SYS_GetGpuAndOutputIdFromDisplayId(displays[d].displayId, &outputGpu, &outputId) != NVAPI_OK) {
+            continue;
+        }
+        if (outputGpu != handle || outputId == 0) {
+            continue;
+        }
+        outputsMask |= outputId;
+
+        NV_GPU_OUTPUT_TYPE outputType = NVAPI_GPU_OUTPUT_UNKNOWN;
+        NvAPI_GPU_GetOutputType(handle, outputId, &outputType);
+
+        NV_EDID edid = {};
+        edid.version = NV_EDID_VER;
+        NvAPI_GPU_GetEDID(handle, outputId, &edid);
+    }
+    // ValidateOutputCombination needs at least two distinct output bits.
+    if (outputsMask != 0 && (outputsMask & (outputsMask - 1)) != 0) {
+        NvAPI_GPU_ValidateOutputCombination(handle, outputsMask);
+    }
+}
+
+// System-level topology/driver reads. They are not tied to a GPU handle, so the
+// poll cycle issues them once when at least one GPU burst actually ran.
+static void nvapi_system_burst() {
+    NV_CHIPSET_INFO chipset = {};
+    chipset.version = NV_CHIPSET_INFO_VER;
+    NvAPI_SYS_GetChipSetInfo(&chipset);
+
+    NV_PHYSICAL_GPUS physical = {};
+    physical.version = NV_PHYSICAL_GPUS_VER;
+    NvAPI_SYS_GetPhysicalGPUs(&physical);
+
+    NV_LOGICAL_GPUS logical = {};
+    logical.version = NV_LOGICAL_GPUS_VER;
+    NvAPI_SYS_GetLogicalGPUs(&logical);
+
+    NV_LID_DOCK_PARAMS lidDock = {};
+    lidDock.version = NV_LID_DOCK_PARAMS_VER;
+    NvAPI_SYS_GetLidAndDockInfo(&lidDock);
+
+    NvU32 driverVersion = 0;
+    NvAPI_ShortString branch = {0};
+    NvAPI_SYS_GetDriverAndBranchVersion(&driverVersion, branch);
 }
 
 // NGX / DRS runtime-parameter path added by the Sept 2026 NVAPI SDK refresh
@@ -358,6 +429,7 @@ void NvapiPoller::thread_func() {
     while (should_run.load()) {
         const auto now = std::chrono::steady_clock::now();
         bool any_checked = false;
+        bool any_burst = false;
         for (size_t k = 0; k < handles.size(); ++k) {
             const int itv = per_gpu[k];
             if (itv <= 0) continue; // GPU interval off
@@ -423,6 +495,7 @@ void NvapiPoller::thread_func() {
 
             auto handle = handles[k];
             for (int round = 0; round < rounds; ++round) {
+                any_burst = true;
                 // Aggressive NVAPI burst — forces high P-states via driver queries
 
                 // 1. Dynamic P-states
@@ -606,10 +679,15 @@ void NvapiPoller::thread_func() {
                 eccConfig.version = NV_GPU_ECC_CONFIGURATION_INFO_VER;
                 NvAPI_GPU_GetECCConfigurationInfo(handle, &eccConfig);
 
-                // 33. Display engine / scanout path (see nvapi_display_burst)
-                nvapi_display_burst(handle);
+                NV_GPU_ECC_ERROR_INFO eccErrors = {};
+                eccErrors.version = NV_GPU_ECC_ERROR_INFO_VER;
+                NvAPI_GPU_GetECCErrorInfo(handle, &eccErrors);
 
-                // 34. On-board illumination MCU (I2C LED controller)
+                // 33. Display engine / scanout / output/EDID path
+                nvapi_display_burst(handle);
+                nvapi_display_output_burst(handle);
+
+                // 34. On-board illumination MCU (I2C LED controller inventory + control readback)
                 NV_GPU_QUERY_ILLUMINATION_SUPPORT_PARM illumSupport = {};
                 illumSupport.version = NV_GPU_QUERY_ILLUMINATION_SUPPORT_PARM_VER;
                 illumSupport.hPhysicalGpu = handle;
@@ -622,6 +700,22 @@ void NvapiPoller::thread_func() {
                     NvAPI_GPU_GetIllumination(&illumination);
                 }
 
+                NV_GPU_CLIENT_ILLUM_DEVICE_INFO_PARAMS illumDevices = {};
+                illumDevices.version = NV_GPU_CLIENT_ILLUM_DEVICE_INFO_PARAMS_VER;
+                NvAPI_GPU_ClientIllumDevicesGetInfo(handle, &illumDevices);
+
+                NV_GPU_CLIENT_ILLUM_DEVICE_CONTROL_PARAMS illumDeviceCtrl = {};
+                illumDeviceCtrl.version = NV_GPU_CLIENT_ILLUM_DEVICE_CONTROL_PARAMS_VER;
+                NvAPI_GPU_ClientIllumDevicesGetControl(handle, &illumDeviceCtrl);
+
+                NV_GPU_CLIENT_ILLUM_ZONE_INFO_PARAMS illumZones = {};
+                illumZones.version = NV_GPU_CLIENT_ILLUM_ZONE_INFO_PARAMS_VER;
+                NvAPI_GPU_ClientIllumZonesGetInfo(handle, &illumZones);
+
+                NV_GPU_CLIENT_ILLUM_ZONE_CONTROL_PARAMS illumZoneCtrl = {};
+                illumZoneCtrl.version = NV_GPU_CLIENT_ILLUM_ZONE_CONTROL_PARAMS_VER;
+                NvAPI_GPU_ClientIllumZonesGetControl(handle, &illumZoneCtrl);
+
                 // 35. Display-driver package info (driver registry path)
                 NV_DISPLAY_DRIVER_INFO driverInfo = {};
                 driverInfo.version = NV_DISPLAY_DRIVER_INFO_VER;
@@ -629,7 +723,15 @@ void NvapiPoller::thread_func() {
 
                 // 36. NGX runtime parameters (Sept 2026 NVAPI SDK, b41741e)
                 nvapi_ngx_burst(ngx_session);
+
+                // 37. Workstation feature state (VR-ready / vGPU provision paths)
+                NvAPI_GPU_QueryWorkstationFeatureSupport(handle, NV_GPU_WORKSTATION_FEATURE_TYPE_NVIDIA_RTX_VR_READY);
+                NvAPI_GPU_QueryWorkstationFeatureSupport(handle, NV_GPU_WORKSTATION_FEATURE_TYPE_PROVIZ);
             }
+        }
+
+        if (any_burst) {
+            nvapi_system_burst();
         }
 
         // Publish the per-card heat state (for any in-process consumer) and the
