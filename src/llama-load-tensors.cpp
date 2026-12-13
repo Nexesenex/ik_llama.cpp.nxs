@@ -8344,7 +8344,7 @@ bool create_tensors_helper::create_tensors() {
                 }
             }
 
-            // MLA tensor distribution 
+            // MLA tensor distribution
             // FORMER: (DEEPSEEK2/GLM_DSA/MISTRAL4). Detect by arch + absence of wk
             // since wkv_b can be null when the model was quantized by mainline llama.cpp.
             if (layer.wo && !layer.wk && model.is_mla_model()) {

@@ -5910,9 +5910,9 @@ void server_context::b_p_p(const int32_t n_ubatch, const int32_t n_batch,  int32
                 const double t_elapsed = t_current - slot.t_start_process_prompt;
                 const double t_since_last = slot.t_last_pp_log > 0 ? (t_current - slot.t_last_pp_log) : t_elapsed;
 
-                const double lb_pp_tok_per_sec = (n_since_last_log > 0 && t_since_last > 0) ? 
+                const double lb_pp_tok_per_sec = (n_since_last_log > 0 && t_since_last > 0) ?
                     (n_since_last_log * 1e6 / t_since_last) : 0;
-                const double cur_pp_tok_per_sec = (n_processed_total > 0 && t_elapsed > 0) ? 
+                const double cur_pp_tok_per_sec = (n_processed_total > 0 && t_elapsed > 0) ?
                     (n_processed_total * 1e6 / t_elapsed) : 0;
                 // const double cur_pp_tok_per_sec = n_processed_total * 1e6 / (t_current - slot.t_start_process_prompt);
 

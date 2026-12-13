@@ -6481,7 +6481,7 @@ static void mul_mat_q8_KV_q8_KV_1(int n, const void * vx, size_t bx, const DataI
         for (int i = 2*(n/64); i < n/32; ++i) {
             auto qx = _mm256_loadu_si256((const __m256i *)x + i);
             auto qy = _mm256_loadu_si256((const __m256i *)y + i);
-            isum256 = ggml_mm256_dpbusd_epi32(isum256, _mm256_add_epi8(qx, _mm256_set1_epi8(127)), qy); 
+            isum256 = ggml_mm256_dpbusd_epi32(isum256, _mm256_add_epi8(qx, _mm256_set1_epi8(127)), qy);
         }
         info.store(0, 0, dx[0]*dy[0]*(hsum_i32_8(isum256) - 127*sy[0]));
 #else

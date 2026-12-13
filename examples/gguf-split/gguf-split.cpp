@@ -272,7 +272,7 @@ static void write_tensor_log(const split_params & params, const std::string & ou
     std::filesystem::path out_path(output_path);
     std::string stem = out_path.stem().string();
     std::string log_path = stem + "-tensorlist.txt";
-    
+
     std::ofstream log_file(log_path, clear ? std::ios::trunc : std::ios::app);
     if (log_file) {
         log_file << tensor_name << " -> " << chunk_file << "\n";
@@ -581,7 +581,7 @@ split_strategy(const split_params & params,
                 auto i_tensor_in = gguf_find_tensor(ctx_gguf, t_name);
                 int src_idx = ctx_sources.size() > 0 && i_tensor_in < (int)tensor_source_file.size()
                     ? tensor_source_file[i_tensor_in] : 0;
-                
+
                 struct ggml_tensor * t = src_idx < (int)ctx_metas.size()
                     ? ggml_get_tensor(ctx_metas[src_idx], t_name)
                     : ggml_get_tensor(ctx_meta, t_name);
@@ -591,7 +591,7 @@ split_strategy(const split_params & params,
                 }
                 auto n_bytes = ggml_nbytes(t);
                 read_buf.resize(n_bytes);
-                
+
                 if (src_idx < (int)f_sources.size()) {
                     auto * f_src = f_sources[src_idx];
                     auto * ctx_src = ctx_sources[src_idx];
@@ -646,21 +646,21 @@ static void gguf_split(const split_params & split_params) {
     char split_prefix[PATH_MAX] = {0};
     char split_path[PATH_MAX] = {0};
     strncpy(split_path, split_params.input.c_str(), sizeof(split_path) - 1);
-    
+
     int n_split_detect = 1;
-    
+
     struct ggml_context * ctx_meta_temp = NULL;
     struct gguf_init_params params_temp = {
         /*.no_alloc = */ true,
         /*.ctx      = */ &ctx_meta_temp,
     };
-    
+
     auto * ctx_gguf_temp = gguf_init_from_file(split_params.input.c_str(), params_temp);
     if (ctx_gguf_temp) {
         auto key_n_split = gguf_find_key(ctx_gguf_temp, LLM_KV_SPLIT_COUNT);
         if (key_n_split >= 0) {
             n_split_detect = gguf_get_val_u16(ctx_gguf_temp, key_n_split);
-            
+
             if (n_split_detect > 1) {
                 // The input can be any shard of the split, not necessarily shard 0,
                 // so try every shard index to recover the prefix (origin: e5ef4bd4312
@@ -685,17 +685,17 @@ static void gguf_split(const split_params & split_params) {
         gguf_free(ctx_gguf_temp);
         ggml_free(ctx_meta_temp);
     }
-    
-if (n_split_detect > 1) {
+
+    if (n_split_detect > 1) {
         // Input is already a split file - process directly without temp file
         fprintf(stderr, "Processing split input files : %d parts\n", n_split_detect);
-        
+
         std::vector<ggml_context *> ctx_metas;
         std::vector<gguf_context *> ctx_ggufs;
         std::vector<std::ifstream *> f_inputs;
         std::vector<int> tensor_source_file;
         auto * ctx_all_gguf = gguf_init_empty();
-        
+
         int n_missing_shards = 0;
         bool first_loaded = false;
         for (int i_split = 0; i_split < n_split_detect; i_split++) {
@@ -777,28 +777,28 @@ if (n_split_detect > 1) {
             }
             fprintf(stderr, "Note: output shard numbering is relative to the loaded subset, use --write-tensor-log to map tensors\n");
         }
-        
+
         write_tensor_log(split_params, split_params.output, "", "", true);
-        
+
         split_strategy strategy(split_params, *f_inputs[0], ctx_all_gguf, ctx_metas[0],
                                 ctx_ggufs, f_inputs, tensor_source_file, ctx_metas);
         int n_split = strategy.ctx_outs.size();
         strategy.print_info();
-        
+
         if (!split_params.dry_run) {
             strategy.write();
         }
-        
+
         gguf_free(ctx_all_gguf);
         for (size_t i = 0; i < ctx_ggufs.size(); i++) {
             gguf_free(ctx_ggufs[i]);
             ggml_free(ctx_metas[i]);
             delete f_inputs[i];
         }
-        
+
         fprintf(stderr, "%s: %d gguf split written with a total of %d tensors.\n",
                 __func__, n_split, strategy.n_tensors);
-        
+
 } else {
         std::ifstream f_input(split_params.input.c_str(), std::ios::binary);
         if (!f_input.is_open()) {

@@ -2004,7 +2004,7 @@ static size_t ggml_cuda_quantize_iq1_s_imatrix(const float * src, void * dst, in
         const float * imatrix) {
     return quantize_imatrix_iq_generic<block_iq1_s>(src, dst, nrows, n_per_row, imatrix,
             iq2_get_tables, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S, quantize_iq1_s_imatrix_kernel, "iq1_s_imatrix");
-}			
+}
 
 // Family entry: plain or imatrix driver per slice.
 size_t ggml_cuda_quantize_iq(int device, ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice,
