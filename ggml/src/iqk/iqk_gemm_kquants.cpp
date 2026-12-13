@@ -4212,7 +4212,6 @@ void iqk_convert_q3_k_r4_q8_k_r16(int n, const void * vx, size_t bx, void * vy, 
 }
 
 // TODO: move this to iqk_gemm_iquants
-// TODO: move this to iqk_gemm_iquants
 #if !defined(HAVE_FANCY_SIMD) && (defined(HAVE_VNNI256) || defined(HAVE_VNNIINT8))
 // Runtime R16 target for the r8 source layout (see g_iqk_r16_path, -rtr16p).
 // Same source reading as iqk_convert_iq4_xs_r8_q8_k_r16 below, but 16-row

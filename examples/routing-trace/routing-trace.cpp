@@ -1,6 +1,7 @@
 // routing-trace: dump MoE routing (ffn_moe_topk expert IDs) per token per layer to JSONL.
-// Optional TRACE_ACT=1: also dump downsampled ffn_moe_gate_par activations.
-// Usage: llama-routing-trace -m model.gguf -f corpus.txt   (env: TRACE_OUT, N_GEN, TRACE_ACT)
+// Optional LLAMA_ROUTING_TRACE_ACT=1: also dump downsampled ffn_moe_gate_par activations.
+// Usage: llama-routing-trace -m model.gguf -f corpus.txt
+//   env: LLAMA_ROUTING_TRACE_OUT, LLAMA_ROUTING_TRACE_N_GEN, LLAMA_ROUTING_TRACE_ACT
 // Corpus format: prompts separated by lines starting with ###PROMPT
 #include "common.h"
 #include "sampling.h"
@@ -115,12 +116,14 @@ int main(int argc, char ** argv) {
         gpt_params_print_usage(argc, argv, params);
         return 1;
     }
-    const char * trace_out = getenv("TRACE_OUT");
+    const char * trace_out = getenv("LLAMA_ROUTING_TRACE_OUT");
     if (!trace_out) trace_out = "trace.jsonl";
     td.out = fopen(trace_out, "w");
     if (!td.out) { fprintf(stderr, "cannot open %s\n", trace_out); return 1; }
-    td.trace_act = getenv("TRACE_ACT") && strcmp(getenv("TRACE_ACT"), "1") == 0;
-    const int n_gen = getenv("N_GEN") ? atoi(getenv("N_GEN")) : 32;
+    const char * trace_act_env = getenv("LLAMA_ROUTING_TRACE_ACT");
+    td.trace_act = trace_act_env && strcmp(trace_act_env, "1") == 0;
+    const char * n_gen_env = getenv("LLAMA_ROUTING_TRACE_N_GEN");
+    const int n_gen = n_gen_env ? atoi(n_gen_env) : 32;
 
     std::mt19937 rng(params.seed);
     llama_backend_init();
