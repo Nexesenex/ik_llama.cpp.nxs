@@ -6097,6 +6097,8 @@ void ggml_set_batch_thread_threshold(const char * expr) {
     if (!expr || expr[0] == '\0') {
         ggml_batch_threshold_value = GGML_BATCH_THREAD_THRESHOLD;
         ggml_batch_threshold_comp = 0;
+        free((void *) g_ggml_batch_thread_thresh_expr);
+        g_ggml_batch_thread_thresh_expr = NULL;
         return;
     }
 
@@ -6122,7 +6124,12 @@ void ggml_set_batch_thread_threshold(const char * expr) {
 
     ggml_batch_threshold_value = val;
     ggml_batch_threshold_comp = comp;
-    g_ggml_batch_thread_thresh_expr = strdup(expr);
+
+    // ggml_init() re-applies the stored expression, so expr may alias the
+    // current value: duplicate before releasing the old copy.
+    char * expr_copy = strdup(expr);
+    free((void *) g_ggml_batch_thread_thresh_expr);
+    g_ggml_batch_thread_thresh_expr = expr_copy;
 }
 
 static int g_ggml_pp_batch_size = 128;
