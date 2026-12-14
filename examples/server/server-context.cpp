@@ -1288,8 +1288,10 @@ bool server_context::l_s_w_t(server_slot& slot, server_task& task) {
     // start each request from the defaults so per-request state that is only
     // conditionally overwritten below (logit_bias, elb_params,
     // dry_sequence_breakers, preserved_tokens, ...) cannot leak in from a
-    // previous request served on this slot
-    slot.sparams = default_sparams;
+    // previous request served on this slot. Keep the previous expiring-logit-bias
+    // parameters so the reusable slot state cache is only reused when the new
+    // request uses the same ELB configuration.
+    auto previous_elb_params = server_apply_sampling_defaults(slot.sparams, default_sparams);
     auto& data = task.data;
     const llama_vocab* vocab = llama_model_get_vocab(model);
 
@@ -2146,8 +2148,9 @@ bool server_context::l_s_w_t(server_slot& slot, server_task& task) {
             break;
         }
 
-        if (!slot.prev_elb_states.empty() && (elb_params == default_sparams.elb_params)) {
-            // no params from the request: reset and reuse the previous states
+        if (!slot.prev_elb_states.empty() && (elb_params == previous_elb_params)) {
+            // the request uses the same ELB configuration as the previous one:
+            // reset and reuse the previous states
             slot.ctx_sampling->elb_states = slot.prev_elb_states;
             for (auto& elb_state: slot.ctx_sampling->elb_states) {
                 elb_state.countup = 0;
