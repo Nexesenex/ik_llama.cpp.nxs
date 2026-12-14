@@ -784,7 +784,16 @@ const func_builtins & value_string_t::get_builtins() const {
             value val_input   = args.get_pos(0);
             value val_default = args.get_kwarg_or_pos("default", 1);
             value val_base    = args.get_kwarg_or_pos("base",    2);
-            const int base = val_base->is_undefined() ? 10 : val_base->as_int();
+            const int64_t base_i = val_base->is_undefined() ? 10 : val_base->as_int();
+            // std::stoi() invokes the UCRT invalid parameter handler and terminates
+            // the process (0xC0000409) when the base is outside [2, 36] and not 0,
+            // instead of throwing a C++ exception. Validate the base up front so a
+            // malformed template raises a regular Jinja error instead of crashing.
+            // Python's int() accepts 0 (auto-detect) and bases 2 through 36.
+            if (base_i != 0 && (base_i < 2 || base_i > 36)) {
+                throw raised_exception("int() base must be >= 2 and <= 36, or 0");
+            }
+            const int base = (int) base_i;
             if (is_val<value_string>(val_input) == false) {
                 throw raised_exception("int() first argument must be a string");
             }

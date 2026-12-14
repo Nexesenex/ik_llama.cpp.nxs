@@ -761,6 +761,29 @@ static void test_filters(testing & t) {
         "3"
     );
 
+    // Invalid bases used to reach the UCRT invalid parameter handler inside
+    // std::stoi(), terminating the process instead of throwing. The filter
+    // must raise a regular Jinja error so a template cannot crash the host.
+    t.test("int from string with invalid base", [](testing & t) {
+        for (int base : {-1, 1, 37}) {
+            const std::string tmpl = "{{ '11'|int(base=" + std::to_string(base) + ") }}";
+            bool threw = false;
+            try {
+                jinja::lexer lexer;
+                auto lexer_res = lexer.tokenize(tmpl);
+                jinja::program ast = jinja::parse_from_tokens(lexer_res);
+                jinja::context ctx(tmpl);
+                jinja::global_from_json(ctx, json::object(), true);
+                jinja::runtime runtime(ctx);
+                const jinja::value results = runtime.execute(ast);
+                runtime.gather_string_parts(results);
+            } catch (const std::exception &) {
+                threw = true;
+            }
+            t.assert_true("base " + std::to_string(base) + " should raise", threw);
+        }
+    });
+
     test_template(t, "float from string",
         "{{ '3.14'|float }}",
         json::object(),
