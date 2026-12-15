@@ -14,6 +14,7 @@
 #include <regex>
 #include <unordered_set>
 #include <algorithm>
+#include <cmath>
 
 #define LLAMA_API_INTERNAL
 
@@ -8003,12 +8004,12 @@ bool create_tensors_helper::create_tensors() {
             LLAMA_LOG_WARN("%s: invalid split_adjust_step_frequency %f, falling back to 0.5\n", __func__, (double) sasf);
             sasf = 0.5f;
         }
-        int effective_sasf;
-        if (sasf < 1) {
-            effective_sasf = int(std::round(1.0f / sasf));
-        } else {
-            effective_sasf = int(std::round(sasf));
-        }
+        // derived frequency must fit in int: 1.0/sasf is computed in double because a
+        // float ratio can overflow to inf for subnormal sasf (e.g. 1e-45), and large
+        // finite values (e.g. 1e30) exceed int range; clamp to n_layer as any
+        // adjust_step >= n_layer already only adjusts the first layer
+        const double sasf_effective = sasf < 1 ? 1.0 / sasf : double(sasf);
+        const int effective_sasf = std::max(1, int(std::round(std::min(sasf_effective, double(std::max(1, n_layer))))));
         int adjust_step;
         if (sasf < 1) {
             adjust_step = std::max(1, int(n_layer / (effective_sasf * model.splits.size())));
