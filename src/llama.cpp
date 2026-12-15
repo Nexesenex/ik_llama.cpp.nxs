@@ -548,7 +548,7 @@ ggml_backend_buffer_type_t llama_model::default_buffer_type_offload(int device) 
     return llama_default_buffer_type_offload(*this, device);
 }
 
-static bool llama_get_device_memory_info(const llama_model & model, int device, size_t & free, size_t & total) {
+bool llama_get_device_memory_info(const llama_model & model, int device, size_t & free, size_t & total) {
     GGML_UNUSED(model);
 #if defined(GGML_USE_RPC)
     int dev_count = (int)llama_get_device_count(model);

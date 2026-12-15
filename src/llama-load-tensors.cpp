@@ -4,12 +4,8 @@
 #include "llama-model.h"
 #include "ggml.h"
 
-#ifdef GGML_USE_CUDA
-#include "../ggml/include/ggml-cuda.h"
-#endif
-#ifdef GGML_USE_VULKAN
-#include "../ggml/include/ggml-vulkan.h"
-#endif
+// free/total device memory is queried through llama_get_device_memory_info(),
+// which also handles RPC devices and the non-CUDA/Vulkan backends.
 
 #include <set>
 #include <map>
@@ -7752,28 +7748,18 @@ bool create_tensors_helper::create_tensors() {
         std::vector<size_t> mem_used(model.splits.size(), 0);
         std::vector<size_t> vram_free(model.splits.size(), 0);
         std::vector<size_t> vram_total(model.splits.size(), 0);
-#if defined(GGML_USE_CUDA)
         for (int i = 0; i < int(model.splits.size()); ++i) {
-            size_t free; size_t total;
-            ggml_backend_cuda_get_device_memory(model.devices[i], &free, &total);
+            size_t free = 0;
+            size_t total = 0;
+            if (!llama_get_device_memory_info(model, model.devices[i], free, total)) {
+                // CPU-only build: no per-device memory query, keep a neutral placeholder
+                free = 1;
+                total = 1;
+            }
             vram_free[i] = free;
             vram_total[i] = total;
             LLAMA_LOG_INFO("GPU %d: total physical VRAM: %.2f MiB, free VRAM: %.2f MiB\n", i, total/1024./1024., free/1024./1024.);
         }
-#elif defined(GGML_USE_VULKAN)
-        for (int i = 0; i < int(model.splits.size()); ++i) {
-            size_t free; size_t total;
-            ggml_backend_vk_get_device_memory(model.devices[i], &free, &total);
-            vram_free[i] = free;
-            vram_total[i] = total;
-            LLAMA_LOG_INFO("GPU %d: total physical VRAM: %.2f MiB, free VRAM: %.2f MiB\n", i, total/1024./1024., free/1024./1024.);
-        }
-#else
-        for (int i = 0; i < int(model.splits.size()); ++i) {
-            vram_free[i] = 1;
-            vram_total[i] = 1;
-        }
-#endif
         size_t mgpu_vram_total = 0; size_t mgpu_vram_free = 0;
         for (int i = 0; i < int(model.splits.size()); ++i) {
             mgpu_vram_total += vram_total[i];

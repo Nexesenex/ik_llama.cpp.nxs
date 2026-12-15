@@ -235,3 +235,8 @@ void  llama_decode_reset();
 void  llama_decode_stop();
 
 std::vector<llama_model *> & llama_all_loaded_models();
+
+// Query free/total memory of an offload device. The index is the global device
+// index stored in llama_model::devices: RPC devices are translated to their
+// endpoint before dispatching, local GPU indices are forwarded to the backend.
+bool llama_get_device_memory_info(const llama_model & model, int device, size_t & free, size_t & total);
