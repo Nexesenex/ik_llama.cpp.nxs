@@ -77,9 +77,9 @@ static std::string escape_json_string_inner(const std::string & s) {
 
 // Repair lone backslashes from unconstrained generation (PR 2470) so streamed
 // tool arguments stay valid JSON. A backslash not followed by a valid JSON
-// escape (" \/bfnrtu) is doubled. Keeps the PR 2470 fallback (no grammar for
-// multi-token markers) while preventing malformed-JSON on Windows paths such
-// as {"filePath":"D:\pinokio\..."} (issue 2492).
+// escape (" \/bfnrt, or u plus four hex digits) is doubled. Keeps the PR 2470
+// fallback (no grammar for multi-token markers) while preventing malformed-JSON
+// on Windows paths such as {"filePath":"D:\pinokio\..."} (issue 2492).
 static std::string repair_lone_backslashes_for_json(const std::string & s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -90,12 +90,19 @@ static std::string repair_lone_backslashes_for_json(const std::string & s) {
             continue;
         }
         char n = (i + 1 < s.size()) ? s[i + 1] : '\0';
-        if (n == '"' || n == '\\' || n == '/' || n == 'b' || n == 'f' || n == 'n' || n == 'r' || n == 't' || n == 'u') {
-            out += c;
-            if (n != '\0') {
-                out += n;
-                ++i;
+        bool valid_escape = n == '"' || n == '\\' || n == '/' || n == 'b' || n == 'f' || n == 'n' || n == 'r' || n == 't';
+        if (n == 'u') {
+            // Only a unicode escape when exactly four hex digits follow; a path
+            // such as D:\users has a lone backslash in front of a literal 'u'.
+            valid_escape = i + 5 < s.size();
+            for (size_t j = i + 2; valid_escape && j < i + 6; ++j) {
+                valid_escape = std::isxdigit(static_cast<unsigned char>(s[j])) != 0;
             }
+        }
+        if (valid_escape) {
+            out += c;
+            out += n;
+            ++i;
         } else {
             out += "\\\\";
         }

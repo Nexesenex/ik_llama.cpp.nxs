@@ -79,6 +79,8 @@ static void test_standard_json_tools_formats(testing & t);
 static void test_standard_json_tools_openai(testing & t);
 static void test_standard_json_tools_cohere(testing & t);
 static void test_standard_json_tools_function_key(testing & t);
+static void test_standard_json_tools_lone_backslashes(testing & t);
+static void test_standard_json_tools_valid_escapes(testing & t);
 
 // normalize_quotes_to_json tests
 static void test_normalize_quotes_to_json(testing & t);
@@ -1539,6 +1541,8 @@ static void test_standard_json_tools_formats(testing & t) {
     t.test("OpenAI format", test_standard_json_tools_openai);
     t.test("Cohere format", test_standard_json_tools_cohere);
     t.test("function-as-key format", test_standard_json_tools_function_key);
+    t.test("lone backslashes in arguments", test_standard_json_tools_lone_backslashes);
+    t.test("valid escapes in arguments", test_standard_json_tools_valid_escapes);
 }
 
 // Test 1: OpenAI Standard Format
@@ -1677,6 +1681,80 @@ static void test_standard_json_tools_function_key(testing & t) {
         t.assert_equal("tool id", "call-0001", msg.tool_calls[0].id);
     }
     t.assert_true("content present", msg.content.find("I'll call the weather") != std::string::npos);
+}
+
+// Parse a single standard JSON tool call and return the mapped message.
+static bool parse_standard_json_tool_call(testing & t, const json & tools, const std::string & input, common_chat_msg & msg) {
+    auto parser = build_chat_peg_parser([&](common_chat_peg_builder & p) {
+        auto tool_call = p.standard_json_tools(
+            "<tool_call>", "</tool_call>", tools,
+            /* parallel */ false,
+            /* force */ false,
+            /* name_key */ "name",
+            /* args_key */ "arguments");
+        return p.content(p.until("<tool_call>")) + p.optional(tool_call) + p.end();
+    });
+
+    // Chat parsing is always lenient (common/chat.cpp passes
+    // COMMON_PEG_PARSE_FLAG_LENIENT); that mode is what enables repairing lone
+    // backslashes instead of failing the whole parse.
+    common_peg_parse_context ctx(input, COMMON_PEG_PARSE_FLAG_LENIENT);
+    auto result = parser.parse(ctx);
+
+    if (!t.assert_true("parse success", result.success())) {
+        return false;
+    }
+
+    auto mapper = common_chat_peg_mapper(msg);
+    mapper.from_ast(ctx.ast, result);
+
+    return t.assert_equal("tool calls count", 1u, msg.tool_calls.size());
+}
+
+// Unconstrained models emit Windows paths with single backslashes. Issue 2492:
+// a lone backslash must survive parsing and be doubled by the mapper so the
+// tool arguments are valid JSON (a non-hex \u is a lone backslash too).
+static void test_standard_json_tools_lone_backslashes(testing & t) {
+    json tools = build_test_tools();
+
+    std::string input =
+        "Let me read the file."
+        "<tool_call>"
+        R"({"name": "get_current_weather", "arguments": {"location": "D:\pinokio\users\me\project.txt", "unit": "fahrenheit"}})"
+        "</tool_call>";
+
+    common_chat_msg msg;
+    if (!parse_standard_json_tool_call(t, tools, input, msg) || msg.tool_calls.empty()) {
+        return;
+    }
+
+    t.assert_equal("tool name", "get_current_weather", msg.tool_calls[0].name);
+    t.assert_equal("tool args", R"({"location": "D:\\pinokio\\users\\me\\project.txt", "unit": "fahrenheit"})",
+                   msg.tool_calls[0].arguments);
+    auto parsed = json::parse(msg.tool_calls[0].arguments, nullptr, false);
+    t.assert_true("tool args are valid JSON", !parsed.is_discarded());
+}
+
+// Genuine JSON escapes must be left untouched by the repair: only lone
+// backslashes are doubled, and a \u escape needs four hex digits.
+static void test_standard_json_tools_valid_escapes(testing & t) {
+    json tools = build_test_tools();
+
+    std::string input =
+        "Let me get the weather."
+        "<tool_call>"
+        R"({"name": "get_current_weather", "arguments": {"location": "A\u00e9B\\C", "unit": "celsius"}})"
+        "</tool_call>";
+
+    common_chat_msg msg;
+    if (!parse_standard_json_tool_call(t, tools, input, msg) || msg.tool_calls.empty()) {
+        return;
+    }
+
+    t.assert_equal("tool name", "get_current_weather", msg.tool_calls[0].name);
+    t.assert_equal("tool args", R"({"location": "A\u00e9B\\C", "unit": "celsius"})", msg.tool_calls[0].arguments);
+    auto parsed = json::parse(msg.tool_calls[0].arguments, nullptr, false);
+    t.assert_true("tool args are valid JSON", !parsed.is_discarded());
 }
 
 // ============================================================================

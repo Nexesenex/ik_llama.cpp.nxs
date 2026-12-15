@@ -714,6 +714,7 @@ struct parser_executor {
     }
 
     static common_peg_parse_result handle_unicode_escape(common_peg_parse_context & ctx, size_t start, size_t & pos) {
+        const size_t u_pos = pos; // points at 'u'; the backslash is at u_pos - 1
         ++pos; // consume 'u'
         for (int i = 0; i < 4; ++i) {
             if (pos >= ctx.input.size()) {
@@ -723,7 +724,15 @@ struct parser_executor {
                 return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_NEED_MORE_INPUT, start, pos);
             }
             if (!is_hex_digit(ctx.input[pos])) {
-                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start);
+                if (!ctx.is_lenient()) {
+                    return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_FAIL, start);
+                }
+                // Lenient (chat) parsing: '\' followed by a literal 'u' is a lone
+                // backslash (e.g. a Windows path such as D:\users), not a unicode
+                // escape. Keep only the backslash as content and let the mapper
+                // re-escape it; 'u' is then parsed as a regular character.
+                pos = u_pos;
+                return common_peg_parse_result(COMMON_PEG_PARSE_RESULT_SUCCESS, start, pos);
             }
             ++pos;
         }
