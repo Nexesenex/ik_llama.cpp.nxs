@@ -366,6 +366,25 @@ if (GGML_CUDA)
         endif()
         endif()
 
+        # ptxas can spend more than 15 minutes on a single all-quants
+        # FlashAttention MMA instance (120-190 MB of PTX per translation unit).
+        # --Ofast-compile trades a little kernel throughput for a much shorter
+        # build.  Apply it to the FlashAttention sources only: a directory-wide
+        # flag would also affect the MMQ/GEMM kernels that dominate token
+        # generation.  "off" keeps the compile commands, and therefore the
+        # ccache keys, unchanged.
+        if (NOT GGML_CUDA_PTXAS_FAST_COMPILE STREQUAL "off"
+            AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+            if (CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.9")
+                set(FA_SRCS ${GGML_SOURCES_CUDA})
+                list(FILTER FA_SRCS INCLUDE REGEX "fattn")
+                set_source_files_properties(${FA_SRCS} PROPERTIES
+                                            COMPILE_OPTIONS "-Xptxas;--Ofast-compile=${GGML_CUDA_PTXAS_FAST_COMPILE}")
+            else()
+                message(WARNING "GGML_CUDA_PTXAS_FAST_COMPILE requires CUDA 12.9 or newer, ignoring")
+            endif()
+        endif()
+
         if (LLAMA_CUDA_ENABLE_UNIFIED_MEMORY)
             add_compile_definitions(GGML_CUDA_ENABLE_UNIFIED_MEMORY)
         endif()
@@ -1091,16 +1110,6 @@ if (GGML_CUDA)
     # set(CUDA_FLAGS -use_fast_math -extended-lambda -lineinfo)
     set(CUDA_FLAGS -use_fast_math -extended-lambda)
 
-    # ptxas can spend more than 15 minutes on a single all-quants
-    # FlashAttention MMA instance (120-190 MB of PTX per translation unit).
-    # Disabling its expensive passes trades a little kernel throughput for a
-    # much shorter build, which is useful for development.  The default keeps
-    # ptxas' own behavior, so the compile command does not change unless the
-    # option is turned off.
-    if (NOT GGML_CUDA_ALLOW_EXPENSIVE_OPTIMIZATIONS
-        AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
-        list(APPEND CUDA_FLAGS -Xptxas --allow-expensive-optimizations=false)
-    endif()
     if (WIN32)
         list(APPEND CUDA_FLAGS -DWIN32_LEAN_AND_MEAN -DNOMINMAX)
     endif()

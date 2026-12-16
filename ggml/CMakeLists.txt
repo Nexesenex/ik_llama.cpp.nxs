@@ -159,8 +159,13 @@ set   (GGML_CUDA_COMPRESSION_MODE "size" CACHE STRING
                                             "ggml: cuda link binary compression mode; requires cuda 12.8+")
 set_property(CACHE GGML_CUDA_COMPRESSION_MODE PROPERTY STRINGS "none;speed;balance;size")
 
-option(GGML_CUDA_ALLOW_EXPENSIVE_OPTIMIZATIONS
-                                            "ggml: allow expensive ptxas optimizations"        ON)
+set   (GGML_CUDA_PTXAS_FAST_COMPILE "off" CACHE STRING
+                                            "ggml: ptxas fast-compile level for FlashAttention (off/min/mid/max)")
+set_property(CACHE GGML_CUDA_PTXAS_FAST_COMPILE PROPERTY STRINGS "off;min;mid;max")
+
+if (NOT GGML_CUDA_PTXAS_FAST_COMPILE MATCHES "^(off|min|mid|max)$")
+    message(FATAL_ERROR "GGML_CUDA_PTXAS_FAST_COMPILE must be one of: off, min, mid, max")
+endif()
 
 option(LLAMA_CUDA_ENABLE_UNIFIED_MEMORY     "llama: enable to avoid OOM in Full Offload"      OFF)
 
