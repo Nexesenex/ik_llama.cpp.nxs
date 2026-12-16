@@ -3477,9 +3477,10 @@ bool llama_model_is_split_mode_graph(const struct llama_model * model) {
 }
 
 bool llama_model_supports_ctx_shift(const struct llama_model * model) {
-    // openPangu and DeepSeek4 keep position-dependent private state outside the generic KV cache.
+    // openPangu, DeepSeek4 and EdgeRock (RMA) keep position-dependent private state outside the generic KV cache.
     // Gemma3 and Cohere2 vary rope geometry per layer without recording it in hparams.swa_layers.
     return model && model->arch != LLM_ARCH_OPENPANGU && model->arch != LLM_ARCH_INKLING2_LOOP && !llm_arch_is_dsv4(model->arch)
+        && !model->hparams.has_rma()
         && model->arch != LLM_ARCH_GEMMA3 && model->arch != LLM_ARCH_COHERE2;
 }
 

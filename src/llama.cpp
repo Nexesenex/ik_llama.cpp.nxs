@@ -3071,30 +3071,41 @@ static bool llama_kv_cache_seq_rm(
     if (p0 < 0) p0 = 0;
     if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
 
+    bool rma_erase = false;
     if (cache.rma) {
-        // RMA is a sequential history: reject any non-full erase.
+        // RMA is a sequential history: reject any erase that removes recorded tokens.
+        // A tail trim starting at or past the recorded history only drops speculative cells.
         llama_pos pos_max = -1;
         for (uint32_t i = 0; i < cache.used_max; ++i) {
-            if (cache.cells[i].pos < 0) {
+            const llama_kv_cell & cell = cache.cells[i];
+            if (cell.pos < 0) {
                 continue;
             }
-            if (seq_id < 0 || cache.cells[i].has_seq_id(seq_id)) {
-                pos_max = std::max(pos_max, cache.cells[i].pos);
+            if (seq_id < 0 || cell.has_seq_id(seq_id)) {
+                pos_max = std::max(pos_max, cell.pos);
             }
         }
-        const bool rma_present = seq_id < 0
-            ? !cache.rma_cache.sequences.empty()
-            : cache.rma_cache.sequences.count(seq_id) > 0;
-        const bool has_data = pos_max >= 0 || rma_present;
-        const bool erase_all = p0 <= 0 && (pos_max < 0 || p1 > pos_max);
-        if (has_data) {
-            if (!erase_all) {
-                return false;
+        bool rma_present = false;
+        llama_pos rma_end = -1;
+        for (const auto & item : cache.rma_cache.sequences) {
+            if (seq_id >= 0 && item.first != seq_id) {
+                continue;
             }
-            if (seq_id < 0) {
-                cache.rma_cache.clear();
-            } else {
-                cache.rma_cache.erase(seq_id);
+            rma_present = true;
+            rma_end = std::max(rma_end, 0);
+            for (const auto & layer : item.second) {
+                rma_end = std::max(rma_end, (llama_pos) layer.second.next_position);
+            }
+        }
+        const bool has_data = pos_max >= 0 || rma_present;
+        const bool erase_all = p0 <= 0 &&
+            (pos_max < 0 || p1 > pos_max) &&
+            (!rma_present || p1 >= rma_end);
+        if (has_data && p0 < p1) {
+            if (erase_all) {
+                rma_erase = true;
+            } else if (rma_present && p0 < rma_end) {
+                return false;
             }
         }
     }
@@ -3183,6 +3194,14 @@ static bool llama_kv_cache_seq_rm(
     if (compact_apply) {
         cache.head_swa     = compact_head;
         cache.pos_base_swa = compact_base;
+    }
+
+    if (rma_erase) {
+        if (seq_id < 0) {
+            cache.rma_cache.clear();
+        } else {
+            cache.rma_cache.erase(seq_id);
+        }
     }
 
     return true;
@@ -6498,6 +6517,9 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
             if (!llama_openpangu_validate_indexer_cache_type(params.idx_type_k, &error_msg)) {
                 throw std::runtime_error(error_msg);
             }
+        }
+        if (params.mtp && (model.arch == LLM_ARCH_EDGEROCK || model.hparams.has_rma())) {
+            throw std::runtime_error("EdgeRock RMA models do not support MTP speculative decoding");
         }
         if (params.defer_experts && params.use_mmap) {
 #ifdef __linux__
@@ -10211,6 +10233,8 @@ static bool get_can_shift(const struct llama_context & lctx) {
     no_shift = no_shift || lctx.kv_self.any_compacted();
     // position-strict recurrent caches cannot be re-positioned by a K-shift
     no_shift = no_shift || lctx.kv_self.conv_state_position_strict || lctx.kv_self.s_l_position_strict;
+    // RMA anchor state records token positions and cannot be re-positioned by a K-shift
+    no_shift = no_shift || lctx.kv_self.rma;
     return !no_shift;
 }
 
@@ -10947,6 +10971,11 @@ struct llama_context * llama_init_from_model(
             LLAMA_LOG_ERROR("%s: %s\n", __func__, error_msg.c_str());
             return nullptr;
         }
+    }
+
+    if (params.mtp && (model->arch == LLM_ARCH_EDGEROCK || model->hparams.has_rma())) {
+        LLAMA_LOG_ERROR("%s: EdgeRock RMA models do not support MTP speculative decoding\n", __func__);
+        return nullptr;
     }
 
     //if (params.flash_attn && model->hparams.n_embd_head_k != model->hparams.n_embd_head_v) {
@@ -12762,11 +12791,12 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     auto & kv = ctx->kv_self;
     auto & ckpt = kv.llama_get_ckpt(ckpt_type);
     const bool is_dsv4 = llm_arch_is_dsv4(ctx->model.arch);
+    const bool has_rma = ctx->model.hparams.has_rma();
 
     kv.save_per_step_ssm     = false;
     ckpt.selected_spec_mode = LLAMA_SPEC_CKPT_NONE;
 
-    if (!kv.checkpoint_supported() && !is_dsv4) {
+    if (!kv.checkpoint_supported() && !is_dsv4 && !has_rma) {
         return (int)LLAMA_SPEC_CKPT_NONE;
     }
 
@@ -12803,6 +12833,16 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
             ? llama_dsv4_spec_ckpt_prepare(ctx, ckpt_type, LLAMA_SPEC_CKPT_GPU_FALLBACK, max_tokens)
             : kv.checkpoint_alloc_shadows(ckpt_type);
     };
+
+    // The per-step and GPU shadow snapshots do not cover the EdgeRock RMA anchor
+    // banks; only the serialized CPU state includes them.
+    if (has_rma) {
+        if (mode != LLAMA_SPEC_CKPT_AUTO && mode != LLAMA_SPEC_CKPT_CPU) {
+            LLAMA_LOG_WARN("%s: checkpoint mode %s does not capture the EdgeRock RMA state; using cpu\n",
+                    __func__, llama_spec_ckpt_mode_name(mode));
+        }
+        requested = LLAMA_SPEC_CKPT_CPU;
+    }
 
     // prefer PER_STEP → GPU_FALLBACK → CPU
     if (requested == LLAMA_SPEC_CKPT_AUTO) {
@@ -12905,7 +12945,8 @@ bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type,
 }
 
 bool llama_rewind_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id, int max_tokens) {
-    llama_spec_ckpt_init(ctx, ckpt_type, LLAMA_SPEC_CKPT_GPU_FALLBACK, max_tokens);
+    const int ckpt_mode = ctx->model.hparams.has_rma() ? LLAMA_SPEC_CKPT_CPU : LLAMA_SPEC_CKPT_GPU_FALLBACK;
+    llama_spec_ckpt_init(ctx, ckpt_type, ckpt_mode, max_tokens);
     auto success = llama_spec_ckpt_save(ctx, ckpt_type, seq_id);
     if (!success) {
         llama_spec_ckpt_discard(ctx, ckpt_type);
@@ -13078,20 +13119,26 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
                 return llama_dsv4_spec_ckpt_restore(ctx, ckpt_type, false, 0);
             }
             const bool is_openpangu = ctx->model.arch == LLM_ARCH_OPENPANGU;
+            const bool has_rma     = ctx->model.hparams.has_rma();
             if (is_openpangu) {
                 // conv state is position-strict, so the tail goes before it is written, with or without state
                 llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
             }
-            if (!ckpt.cpu_state_data.empty()) {
-                const size_t restored = llama_state_seq_set_data(
-                    ctx, ckpt.cpu_state_data.data(), ckpt.cpu_state_data.size(),
-                    seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                if (is_openpangu && restored != ckpt.cpu_state_data.size()) {
-                    return LLAMA_SPEC_CKPT_RESTORE_FAILED;
-                }
+            if (ckpt.cpu_state_data.empty()) {
+                LLAMA_LOG_ERROR("%s: no serialized checkpoint state for sequence %d\n", __func__, seq_id);
+                return LLAMA_SPEC_CKPT_RESTORE_FAILED;
             }
-            if (!is_openpangu) {
-                llama_kv_cache_seq_rm(kv, seq_id, n_past, -1);
+            const size_t restored = llama_state_seq_set_data(
+                ctx, ckpt.cpu_state_data.data(), ckpt.cpu_state_data.size(),
+                seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            if (restored != ckpt.cpu_state_data.size()) {
+                LLAMA_LOG_ERROR("%s: failed to restore serialized checkpoint state for sequence %d\n", __func__, seq_id);
+                return LLAMA_SPEC_CKPT_RESTORE_FAILED;
+            }
+            if (!is_openpangu && !llama_kv_cache_seq_rm(kv, seq_id, n_past, -1) && has_rma) {
+                LLAMA_LOG_ERROR("%s: cannot trim RMA checkpoint state at position %d for sequence %d\n",
+                        __func__, (int) n_past, (int) seq_id);
+                return LLAMA_SPEC_CKPT_RESTORE_FAILED;
             }
             return LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
         }
@@ -14050,8 +14097,9 @@ struct llama_data_read {
     }
 
     // A partial restore carries no K/V, so keep the sequence's own cells instead of allocating new ones
-    bool read_kv_cache_meta_partial_keep(struct llama_context * ctx, uint32_t cell_count, llama_seq_id dest_seq_id) {
+    bool read_kv_cache_meta_partial_keep(struct llama_context * ctx, uint32_t cell_count, llama_seq_id dest_seq_id, llama_pos & trim_from) {
         struct llama_kv_cache & kv_self = ctx->kv_self;
+        trim_from = -1;
         if (cell_count > kv_self.size) {
             LLAMA_LOG_ERROR("%s: not enough cells in kv cache\n", __func__);
             return false;
@@ -14082,14 +14130,15 @@ struct llama_data_read {
         for (auto pos : saved) {
             max_saved = std::max(max_saved, pos);
             if (!have.count(pos)) {
-                LLAMA_LOG_WARN("%s: seq %d has no cell at saved position %d; refusing partial restore\n", __func__, dest_seq_id, pos);
+                LLAMA_LOG_WARN("%s: seq %d has no cell at saved position %d; refusing partial restore\n", __func__, (int) dest_seq_id, (int) pos);
                 return false;
             }
         }
-        if (!llama_kv_cache_seq_rm(kv_self, dest_seq_id, max_saved + 1, -1)) {
-            LLAMA_LOG_WARN("%s: could not drop seq %d cells past %d; refusing partial restore\n", __func__, dest_seq_id, max_saved);
+        if (max_saved == std::numeric_limits<llama_pos>::max()) {
+            LLAMA_LOG_ERROR("%s: saved position is out of range; refusing partial restore\n", __func__);
             return false;
         }
+        trim_from = max_saved + 1;
         return true;
     }
 
@@ -14982,6 +15031,24 @@ struct llama_data_read {
         if (hparams.has_rma()) {
             llama_rma_cache restored;
             restored.read([&](size_t size) { return read(size); }, seq_id);
+            for (const auto & seq : restored.sequences) {
+                if (seq.first < 0 || (uint32_t) seq.first >= ctx->cparams.n_seq_max) {
+                    throw std::runtime_error("Invalid EdgeRock RMA sequence");
+                }
+                for (const auto & item : seq.second) {
+                    const int32_t layer = item.first;
+                    const llama_rma_state & state = item.second;
+                    if (layer < 0 || (size_t) layer >= kv_self.rma_ops.size() ||
+                        hparams.is_recurrent((uint32_t) layer)) {
+                        throw std::runtime_error("Invalid EdgeRock RMA layer");
+                    }
+                    const auto & op = kv_self.rma_ops[layer];
+                    if (state.groups != op.groups || state.heads != op.heads || state.dim != op.dim ||
+                        state.capacity != op.capacity || state.chunk != op.chunk) {
+                        throw std::runtime_error("Incompatible EdgeRock RMA state geometry");
+                    }
+                }
+            }
             if (seq_id < 0) {
                 kv_self.rma_cache = std::move(restored);
             } else {
@@ -15005,6 +15072,14 @@ struct llama_data_read {
         uint32_t cell_count;
         read_to(&cell_count, sizeof(cell_count));
 
+        auto cleanup_restore = [&]() {
+            if (seq_id == -1) {
+                llama_kv_cache_clear(ctx);
+            } else {
+                llama_kv_cache_seq_rm(ctx, seq_id, -1, -1);
+            }
+        };
+
         const bool openpangu_partial = llama_kv_has_openpangu_partial_state(ctx->kv_self, ctx->model.arch, flags);
         const bool skip_meta_layout = cell_count == LLAMA_OPENPANGU_PARTIAL_LAYOUT_MAGIC;
         if (openpangu_partial != skip_meta_layout) {
@@ -15012,10 +15087,15 @@ struct llama_data_read {
         }
 
         if (openpangu_partial) {
-            if (!read_kv_cache_data(ctx, 0, seq_id, flags)) {
-                throw std::runtime_error("failed to restore kv cache: openPangu partial state");
+            try {
+                if (!read_kv_cache_data(ctx, 0, seq_id, flags)) {
+                    throw std::runtime_error("failed to restore kv cache: openPangu partial state");
+                }
+                return;
+            } catch (...) {
+                cleanup_restore();
+                throw;
             }
-            return;
         }
 
         struct llama_kv_cache & kv_self = ctx->kv_self;
@@ -15049,25 +15129,34 @@ struct llama_data_read {
             }
         }
 
-        // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
-        partial_keep_positions.clear();
-        const bool partial_keep = (ctx->model.arch == LLM_ARCH_QWEN4EXP || llm_arch_is_dsv4(ctx->model.arch)) &&
+        try {
+            // scalars before rows: they set the placement offset, and seq_rm inside meta resets head_swa
+            partial_keep_positions.clear();
+            const bool partial_keep = (ctx->model.arch == LLM_ARCH_QWEN4EXP || llm_arch_is_dsv4(ctx->model.arch) || ctx->model.hparams.has_rma()) &&
                 (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != 0 && seq_id != -1 && !compact_blob;
-        bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id)
-                                : read_kv_cache_meta(ctx, cell_count, seq_id);
-        if (res && compact_blob) {
-            kv_self.pos_base_swa = restore_pos_base;
-            kv_self.head_swa     = restore_head_swa;
-        }
-        res = res && read_kv_cache_data(ctx, cell_count, seq_id, flags);
-
-        if (!res) {
-            if (seq_id == -1) {
-                llama_kv_cache_clear(ctx);
-            } else {
-                llama_kv_cache_seq_rm(ctx, seq_id, -1, -1);
+            llama_pos partial_keep_trim = -1;
+            bool res = partial_keep ? read_kv_cache_meta_partial_keep(ctx, cell_count, seq_id, partial_keep_trim)
+                                    : read_kv_cache_meta(ctx, cell_count, seq_id);
+            if (res && compact_blob) {
+                kv_self.pos_base_swa = restore_pos_base;
+                kv_self.head_swa     = restore_head_swa;
             }
-            throw std::runtime_error("failed to restore kv cache");
+            res = res && read_kv_cache_data(ctx, cell_count, seq_id, flags);
+            // trim after data restore so RMA sees the checkpoint's recorded history end
+            if (res && partial_keep && partial_keep_trim >= 0) {
+                res = llama_kv_cache_seq_rm(kv_self, seq_id, partial_keep_trim, -1);
+                if (!res) {
+                    LLAMA_LOG_WARN("%s: could not drop seq %d cells past %lld; refusing partial restore\n",
+                            __func__, (int) seq_id, (long long) partial_keep_trim - 1);
+                }
+            }
+
+            if (!res) {
+                throw std::runtime_error("failed to restore kv cache");
+            }
+        } catch (...) {
+            cleanup_restore();
+            throw;
         }
     }
 };

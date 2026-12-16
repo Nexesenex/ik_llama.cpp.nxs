@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -214,9 +215,12 @@ struct llama_rma_state {
     static llama_rma_state read(ReadFn && read) {
         int32_t f[8];
         std::memcpy(f, read(sizeof(f)), sizeof(f));
-        if (f[0] <= 0 || f[0] > 32 || f[1] <= 0 || f[1] > 128 || f[2] <= 0 || f[2] > 512 ||
+        if (f[0] <= 0 || f[0] > 32 || f[1] <= 0 || f[1] > 128 || f[1] % f[0] != 0 ||
+            f[2] <= 0 || f[2] > 512 ||
             f[3] <= 0 || f[3] > 4096 || f[4] <= 0 || f[4] > 1024 ||
-            f[5] < 0 || f[5] > f[3] || f[6] < 0 || f[6] >= f[4] || f[7] < 0) {
+            f[5] < 0 || f[5] > f[3] || f[6] < 0 || f[6] >= f[4] ||
+            f[7] < 0 || f[7] >= std::numeric_limits<int32_t>::max() ||
+            f[5] > f[7] || f[6] > f[7]) {
             throw std::runtime_error("Invalid EdgeRock RMA state header");
         }
         llama_rma_state state(f[0], f[1], f[2], f[3], f[4]);
@@ -273,27 +277,46 @@ struct llama_rma_cache {
         uint32_t magic = 0, count = 0;
         std::memcpy(&magic, read(sizeof(magic)), sizeof(magic));
         std::memcpy(&count, read(sizeof(count)), sizeof(count));
-        if (magic != 0x524d4131 || count > 4096) {
+        if (magic != 0x524d4131 || count > 4096 || (destination >= 0 && count > 1)) {
             throw std::runtime_error("Invalid EdgeRock RMA cache");
         }
-        if (destination < 0) {
-            sequences.clear();
-        } else {
-            sequences.erase(destination);
-        }
+        std::map<int32_t, std::map<int32_t, llama_rma_state>> parsed;
         for (uint32_t i = 0; i < count; ++i) {
             int32_t source = 0;
             uint32_t layers = 0;
             std::memcpy(&source, read(sizeof(source)), sizeof(source));
             std::memcpy(&layers, read(sizeof(layers)), sizeof(layers));
-            if (layers > 256) {
-                throw std::runtime_error("Invalid EdgeRock RMA layer count");
+            if (source < 0 || layers > 256) {
+                throw std::runtime_error("Invalid EdgeRock RMA cache");
             }
-            auto & selected = sequences[destination < 0 ? source : destination];
+            const int32_t seq = destination < 0 ? source : destination;
+            auto seq_it = parsed.find(seq);
+            if (seq_it == parsed.end()) {
+                seq_it = parsed.emplace(seq, std::map<int32_t, llama_rma_state>()).first;
+            } else if (destination < 0) {
+                throw std::runtime_error("Invalid EdgeRock RMA cache: duplicate sequence");
+            }
+            auto & selected = seq_it->second;
             for (uint32_t j = 0; j < layers; ++j) {
                 int32_t layer = 0;
                 std::memcpy(&layer, read(sizeof(layer)), sizeof(layer));
-                selected[layer] = llama_rma_state::read(read);
+                if (layer < 0) {
+                    throw std::runtime_error("Invalid EdgeRock RMA layer");
+                }
+                if (selected.count(layer) != 0) {
+                    throw std::runtime_error("Invalid EdgeRock RMA cache: duplicate layer");
+                }
+                auto state = llama_rma_state::read(read);
+                selected.emplace(layer, std::move(state));
+            }
+        }
+        if (destination < 0) {
+            sequences = std::move(parsed);
+        } else {
+            sequences.erase(destination);
+            auto it = parsed.find(destination);
+            if (it != parsed.end()) {
+                sequences.emplace(destination, std::move(it->second));
             }
         }
     }
