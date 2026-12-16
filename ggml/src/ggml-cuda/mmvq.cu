@@ -364,6 +364,14 @@ void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         w->nb[1], gate->nb[1], gate->nb[2], int(dst->ne[2]),
         x->ne[1] > 1 && x->ne[1] < ids->ne[0] ? int(x->ne[1]) : 0,
         ids->nb[1], qrow*x->ne[1], dst->nb[2]};
+    // Every launcher skips slots whose SER expert id is negative (dropped expert), so the
+    // corresponding dst rows would otherwise keep uninitialized/stale data. That is not merely
+    // cosmetic: the combine step multiplies those rows by a zero routing weight, and 0 * NaN
+    // (or 0 * Inf) propagates NaN. The non-batched fallback below zeroes dst for the same reason.
+    // With the ADD_ID fusion dst aliases the ADD_ID output (the fusion requires next->data ==
+    // dst->data), so this single memset also clears the fused destination that add-id.cu would
+    // have zero-filled on its own.
+    CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
     get_mmvq_launcher(w->type)(args, stream);
     CUDA_CHECK(cudaGetLastError());
 }
