@@ -327,11 +327,11 @@ if (GGML_CUDA)
         if (GGML_CUDA_FA)
         if (GGML_CUDA_FA_ALL_QUANTS)
             file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*.cu")
-            # Q4_1 and Q6_1 were retired from the vec FlashAttention dispatch
-            # (both as K/V and as Q) by a51b4ad92c0 and fc0b5f9c945; the
-            # generated instances are still in the tree.  Skip them instead of
-            # compiling dead code.
-            list(FILTER SRCS EXCLUDE REGEX "fattn-vec-.*q(4_1|6_1).*[.]cu$")
+            # Q4_1, Q5_1 and Q6_1 were retired from the vec FlashAttention
+            # dispatch (both as K/V and as Q) by a51b4ad92c0, d73ee4d1d48
+            # and fc0b5f9c945; the generated instances are still in the tree.
+            # Skip them instead of compiling dead code.
+            list(FILTER SRCS EXCLUDE REGEX "fattn-vec-.*q(4_1|5_1|6_1).*[.]cu$")
             list(APPEND GGML_SOURCES_CUDA ${SRCS})
             add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
         else()
@@ -575,11 +575,11 @@ if (GGML_HIPBLAS)
     if (GGML_CUDA_FA)
     if (GGML_CUDA_FA_ALL_QUANTS)
         file(GLOB   SRCS "ggml-cuda/template-instances/fattn-vec*.cu")
-        # Q4_1 and Q6_1 were retired from the vec FlashAttention dispatch
-        # (both as K/V and as Q) by a51b4ad92c0 and fc0b5f9c945; the
-        # generated instances are still in the tree.  Skip them instead of
-        # compiling dead code.
-        list(FILTER SRCS EXCLUDE REGEX "fattn-vec-.*q(4_1|6_1).*[.]cu$")
+        # Q4_1, Q5_1 and Q6_1 were retired from the vec FlashAttention
+        # dispatch (both as K/V and as Q) by a51b4ad92c0, d73ee4d1d48
+        # and fc0b5f9c945; the generated instances are still in the tree.
+        # Skip them instead of compiling dead code.
+        list(FILTER SRCS EXCLUDE REGEX "fattn-vec-.*q(4_1|5_1|6_1).*[.]cu$")
         list(APPEND GGML_SOURCES_ROCM ${SRCS})
         add_compile_definitions(GGML_CUDA_FA_ALL_QUANTS)
     else()
