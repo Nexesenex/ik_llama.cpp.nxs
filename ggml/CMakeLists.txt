@@ -159,6 +159,9 @@ set   (GGML_CUDA_COMPRESSION_MODE "size" CACHE STRING
                                             "ggml: cuda link binary compression mode; requires cuda 12.8+")
 set_property(CACHE GGML_CUDA_COMPRESSION_MODE PROPERTY STRINGS "none;speed;balance;size")
 
+option(GGML_CUDA_ALLOW_EXPENSIVE_OPTIMIZATIONS
+                                            "ggml: allow expensive ptxas optimizations"        ON)
+
 option(LLAMA_CUDA_ENABLE_UNIFIED_MEMORY     "llama: enable to avoid OOM in Full Offload"      OFF)
 
 option(GGML_IQK_FLASH_ATTENTION             "ggml: enable the IQK FlashAttention CPU kernels" ON)

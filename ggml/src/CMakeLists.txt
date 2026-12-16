@@ -1090,6 +1090,17 @@ set(CUDA_CXX_FLAGS "")
 if (GGML_CUDA)
     # set(CUDA_FLAGS -use_fast_math -extended-lambda -lineinfo)
     set(CUDA_FLAGS -use_fast_math -extended-lambda)
+
+    # ptxas can spend more than 15 minutes on a single all-quants
+    # FlashAttention MMA instance (120-190 MB of PTX per translation unit).
+    # Disabling its expensive passes trades a little kernel throughput for a
+    # much shorter build, which is useful for development.  The default keeps
+    # ptxas' own behavior, so the compile command does not change unless the
+    # option is turned off.
+    if (NOT GGML_CUDA_ALLOW_EXPENSIVE_OPTIMIZATIONS
+        AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
+        list(APPEND CUDA_FLAGS -Xptxas --allow-expensive-optimizations=false)
+    endif()
     if (WIN32)
         list(APPEND CUDA_FLAGS -DWIN32_LEAN_AND_MEAN -DNOMINMAX)
     endif()
