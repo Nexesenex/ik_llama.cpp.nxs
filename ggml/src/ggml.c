@@ -6253,19 +6253,16 @@ static thread_ret_t ggml_threadpool_worker(void * data) {
         }
 acquire:
         mtx_lock(&tp->mutex);
-        // Wait until generation changes (new work), stop, or unpause
-        while (tp->generation == my_gen && !atomic_load(&tp->stop) && !atomic_load(&tp->pause_flag)) {
+        // Wait for new work unless stopped. Paused workers stay asleep; a
+        // resume only wakes them to re-check the generation, not to replay the
+        // last graph, and a pause must not turn the loop into a busy spin.
+        while (!atomic_load(&tp->stop) &&
+               (atomic_load(&tp->pause_flag) || tp->generation == my_gen)) {
             cnd_wait(&tp->cv_work, &tp->mutex);
         }
         if (atomic_load(&tp->stop)) {
             mtx_unlock(&tp->mutex);
             break;
-        }
-        // Woken by unpause or new work. If still paused (spurious wake), sync gen and wait again.
-        if (atomic_load(&tp->pause_flag)) {
-            my_gen = tp->generation;
-            mtx_unlock(&tp->mutex);
-            continue;
         }
         my_gen = tp->generation;
         // Excess worker (ith >= n_threads_cur): skip compute, go back to sleep
