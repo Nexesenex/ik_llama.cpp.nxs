@@ -686,7 +686,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int nbatch_K2       = c::get_nbatch_K2_device(ncols);
     constexpr int nbatch_V2       = c::get_nbatch_V2_device(ncols);
 
-    constexpr int stride_tile_Q = DKQ/2     + 4;
+    [[maybe_unused]] constexpr int stride_tile_Q = DKQ/2     + 4;
     constexpr int stride_tile_K = nbatch_K2 + 4;
 
     static_assert(!mla || nbatch_K2 >= nbatch_V2, "bad nbatch_K2, nbatch_V2 for MLA");
@@ -696,16 +696,16 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     const int k_VKQ_0 = kb0 * c::nbatch_fa;
     // use_sparse: mask_h2 holds the KV row indices of this Q row
-    const int * kv_idx = use_sparse ? (const int *) mask_h2 + k_VKQ_0 : nullptr;
+    [[maybe_unused]] const int * kv_idx = use_sparse ? (const int *) mask_h2 + k_VKQ_0 : nullptr;
     const int   kv_row = use_sparse ? 0 : k_VKQ_0;
     tile_C_KQ KQ_C[c::nbatch_fa/(np*tile_C_KQ::I) * ntiles];
 
     // Use wide variants of tiles if ntiles >= 2.
-    tile_B_16     * Q_B_16   = (tile_B_16     *) Q_B;
-    tile_C_VKQ_16 * VKQ_C_16 = (tile_C_VKQ_16 *) VKQ_C;
-    tile_C_KQ_16  * KQ_C_16  = (tile_C_KQ_16  *) KQ_C;
+    [[maybe_unused]] tile_B_16     * Q_B_16   = (tile_B_16     *) Q_B;
+    [[maybe_unused]] tile_C_VKQ_16 * VKQ_C_16 = (tile_C_VKQ_16 *) VKQ_C;
+    [[maybe_unused]] tile_C_KQ_16  * KQ_C_16  = (tile_C_KQ_16  *) KQ_C;
 
-    bool tail = false;
+    [[maybe_unused]] bool tail = false;
     auto fill_bias = [&]() {
         if constexpr (use_rel_bias) {
             tail = fattn_rel_bias_tail_tile<c::nbatch_fa>(rel_bias, bias_head.col.q, k_VKQ_0);
@@ -718,7 +718,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     if constexpr (nstages > 1) {
         static_assert(!mla, "multi-stage loading not implemented for MLA");
         static_assert(nbatch_K2 == DKQ/2, "batching not implemented for multi stage loading");
-        constexpr bool use_cp_async = true;
+        [[maybe_unused]] constexpr bool use_cp_async = true;
         fill_bias();
         cp_async_wait_all();
         __syncthreads();
@@ -732,7 +732,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             flash_attn_ext_f16_expand_inplace<DKQ, type_K>(tile_K);
         }
     } else {
-        constexpr bool use_cp_async = nstages == 1;
+        [[maybe_unused]] constexpr bool use_cp_async = nstages == 1;
         if constexpr (use_sparse) {
             flash_attn_ext_f16_load_mask_sparse<c::nbatch_fa>(kv_idx, tile_mask);
         } else if (ncols2 > 1 || mask_h2) {
@@ -743,7 +743,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
     for (int k0_start = 0; k0_start < DKQ/2; k0_start += nbatch_K2) {
         const int k0_stop = k0_start + nbatch_K2 < DKQ/2 ? k0_start + nbatch_K2 : DKQ/2;
-        const int k0_diff = k0_stop - k0_start;
+        [[maybe_unused]] const int k0_diff = k0_stop - k0_start;
 
         if constexpr (nstages <= 1) {
             if (k0_start == 0) {
@@ -991,7 +991,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 
     // Convert KQ C tiles into B tiles for VKQ calculation:
     tile_B B[c::nbatch_fa/(np*2*tile_B::J) * ntiles];
-    tile_B_16 * B_16 = (tile_B_16 *) B;
+    [[maybe_unused]] tile_B_16 * B_16 = (tile_B_16 *) B;
     static_assert(c::nbatch_fa % (np*2*tile_B::J) == 0, "bad loop size");
     if constexpr (ntiles == 1) {
 #pragma unroll
@@ -1037,7 +1037,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
 #pragma unroll
     for (int i0_stop = DV; i0_stop > 0; i0_stop -= 2*nbatch_V2) {
         const int i0_start = i0_stop - 2*nbatch_V2 > 0 ? i0_stop - 2*nbatch_V2 : 0;
-        const int i0_diff  = i0_stop - i0_start;
+        [[maybe_unused]] const int i0_diff  = i0_stop - i0_start;
 
         if (nstages <= 1 && i0_start < reusable_cutoff) {
             if constexpr (nstages == 1 && type_V != GGML_TYPE_F16) {
@@ -1176,8 +1176,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     tile_B       Q_B[(c::Q_in_reg ? DKQ/(2*tile_B::J) : 1) * ntiles];
     tile_C_VKQ VKQ_C[DV/tile_C_VKQ::I  * ntiles];
 
-    tile_B_16     * Q_B_16   = (tile_B_16     *) Q_B;
-    tile_C_VKQ_16 * VKQ_C_16 = (tile_C_VKQ_16 *) VKQ_C;
+    [[maybe_unused]] tile_B_16     * Q_B_16   = (tile_B_16     *) Q_B;
+    [[maybe_unused]] tile_C_VKQ_16 * VKQ_C_16 = (tile_C_VKQ_16 *) VKQ_C;
 
     float KQ_rowsum[cols_per_thread] = {0.0f};
     float KQ_max[cols_per_thread];
@@ -2501,7 +2501,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ct
 
 template <int DKQ, int DV, int ncols2>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    const ggml_tensor * Q = dst->src[0];
+    [[maybe_unused]] const ggml_tensor * Q = dst->src[0];
 
     if constexpr (DKQ == 512 && ncols2 == 2) {
         ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 8, ncols2>(ctx, dst);

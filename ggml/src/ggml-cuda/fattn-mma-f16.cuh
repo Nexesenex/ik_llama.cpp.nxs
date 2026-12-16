@@ -345,10 +345,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     cp_async_wait_all();
     __syncthreads();
     constexpr int raw_K_bytes = KQ_per_iter*fattn_mma_slot_bytes<D, type_K>;
-    constexpr int raw_V_bytes = KQ_per_iter*fattn_mma_slot_bytes<D, type_V>;
+    [[maybe_unused]] constexpr int raw_V_bytes = KQ_per_iter*fattn_mma_slot_bytes<D, type_V>;
     half2 * tile_V = type_V == GGML_TYPE_F16 ? tile_K_end : tile_K;
     char * raw_K = (char *) tile_K_end;
-    char * raw_V = raw_K + raw_K_bytes;
+    [[maybe_unused]] char * raw_V = raw_K + raw_K_bytes;
     if constexpr (type_V == GGML_TYPE_F16) {
         flash_attn_ext_f16_load_tile<D, nwarps, KQ_per_iter>(V_h2 + k_VKQ_0*stride_V, tile_V, stride_V);
     } else {
@@ -411,9 +411,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     float KQ_rowsum_add[cols_per_thread] = {0.0f};
 
 #ifdef CP_ASYNC_AVAILABLE
-    constexpr bool reuse_K_after_sync = true;
+    [[maybe_unused]] constexpr bool reuse_K_after_sync = true;
 #else
-    constexpr bool reuse_K_after_sync = false;
+    [[maybe_unused]] constexpr bool reuse_K_after_sync = false;
 #endif
 
     if (ntiles == 1) {
@@ -1793,7 +1793,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
     fattn_kernel_mma_t fattn_kernel;
-    const bool use_rel_bias = dst->src[6] != nullptr;
+    [[maybe_unused]] const bool use_rel_bias = dst->src[6] != nullptr;
     if (logit_softcap == 0.0f) {
         constexpr bool use_logit_softcap = false;
         if constexpr (D == 128) {
