@@ -6307,6 +6307,10 @@ bool ggml_threadpool_params_match(const struct ggml_threadpool_params * p0, cons
 }
 
 struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * params) {
+    if (!params || params->n_threads < 1 || params->n_threads > GGML_MAX_N_THREADS) {
+        return NULL;
+    }
+
     struct ggml_threadpool * tp = (struct ggml_threadpool *)malloc(sizeof(struct ggml_threadpool));
     if (!tp) {
         return NULL;
@@ -6335,9 +6339,12 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * par
 
         int rc = pthread_create(&tp->threads[i - 1], NULL, ggml_threadpool_worker, &tp->workers[i - 1]);
         if (rc != 0) {
-            // Cleanup already created threads
+            // Cleanup already created threads (broadcast under the mutex so a
+            // worker cannot miss the stop wakeup before it enters cnd_wait)
+            mtx_lock(&tp->mutex);
             atomic_store(&tp->stop, true);
             cnd_broadcast(&tp->cv_work);
+            mtx_unlock(&tp->mutex);
             for (int j = 1; j < i; j++) {
                 pthread_join(tp->threads[j - 1], NULL);
             }
