@@ -280,6 +280,9 @@ bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * ad
         else return false;
         if (sh->type != GGML_TYPE_F32 || !ggml_are_same_shape(sh, mmadd) || !ggml_are_same_shape(add2, mmadd) ||
             sh->nb[0] != sizeof(float) || add2->nb[0] != sizeof(float)) return false;
+        // The kernel writes add1 (the expert sum) before it reads sh for the final add.
+        // If they share storage, the write would destroy the shared-expert addend.
+        if (sk_overlap(add1, sh)) return false;
     }
 
     // outputs: add1 (e), mmadd (r), add2 (f). Only exact aliasing with an input read at the same index is safe.
