@@ -492,7 +492,12 @@ static void mul_mat_vec_q_cuda_T(const mmvq_args & args, cudaStream_t stream) {
     }
     } else {
 #if !defined(GGML_USE_MUSA)
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && args.ncols_y <= MMVQ_MAX_BATCH_SIZE && args.ncols_x <= mmvq_blocks_per_warp<type>()*ggml_cuda_type_traits<type>::qk) {
+    // mul_mat_vec_q_short_rows has no blockIdx.z loop: it always addresses the token-0 slice
+    // (vy/dst are offset by i2*nb12/nb2 only), so it is only valid when a single token is
+    // launched. The batched MUL_MAT_ID/up-gate path packs 2..MMVQ_MAX_BATCH_SIZE tokens into
+    // blockIdx.z (and flattens the q8_1 input over (slot, token)), so it must fall through to
+    // the general kernel below, which applies expert()/input()/output() per blockIdx.z.
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && args.n_tokens == 1 && args.ncols_y <= MMVQ_MAX_BATCH_SIZE && args.ncols_x <= mmvq_blocks_per_warp<type>()*ggml_cuda_type_traits<type>::qk) {
         const dim3 block_nums_s((args.nrows_x + mmvq_short_rows_per_block - 1) / mmvq_short_rows_per_block, args.ne2, 1);
         const dim3 block_dims_s(WARP_SIZE, mmvq_short_rows_per_block, 1);
         switch (args.ncols_y) {
