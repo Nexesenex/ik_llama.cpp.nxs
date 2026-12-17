@@ -13863,6 +13863,21 @@ static void dequantize_block_q1_0_g128_r8(const block_q1_0_g128_r8 & x, int8_t *
     }
 }
 
+size_t quantize_q1_0_g128_r8(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        const quantize_user_data * user_data) {
+    GGML_ASSERT(nrows % QK1_0_G128_R8_ROWS == 0);
+    auto row_size_0 = ggml_row_size(GGML_TYPE_Q1_0_G128, n_per_row);
+    std::vector<char> qtmp(QK1_0_G128_R8_ROWS*row_size_0);
+    char * qrow = (char *)dst;
+    for (int64_t row = 0; row < nrows; row += QK1_0_G128_R8_ROWS) {
+        quantize_q1_0_g128(src, qtmp.data(), QK1_0_G128_R8_ROWS, n_per_row, imatrix, user_data);
+        repack_q1_0_g128_r8(QK1_0_G128_R8_ROWS, (int)n_per_row, (const block_q1_0_g128 *)qtmp.data(), (block_q1_0_g128_r8 *)qrow, false);
+        src += QK1_0_G128_R8_ROWS*n_per_row;
+        qrow += QK1_0_G128_R8_ROWS*row_size_0;
+    }
+    return nrows*row_size_0;
+}
+
 void dequantize_row_q1_0_g128_r8(const block_q1_0_g128_r8 * x, float * y, int64_t n) {
     const int n_per_row = (int)(n/QK1_0_G128_R8_ROWS);
     GGML_ASSERT(n_per_row % QK1_0_G128 == 0);
