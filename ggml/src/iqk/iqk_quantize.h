@@ -410,6 +410,7 @@ void   repack_ptq1_0_r8(int nrows, int n_per_row, const block_ptq1_0 * GGML_REST
 void   dequantize_row_ptq1_0_r8(const block_ptq1_0_r8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 void   quantize_row_ptq1_0_r8(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
 void   quantize_row_ptq1_0_r8_ref(const float * GGML_RESTRICT x, block_ptq1_0_r8 * GGML_RESTRICT y, int64_t k);
+size_t quantize_ptq1_0_r8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix, const struct quantize_user_data * use_data);
 void   vec_dot_ptq1_0_r8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 
 void   quantize_row_mxfp4_r8_ref(const float * GGML_RESTRICT x, block_mxfp4_r8  * GGML_RESTRICT y, int64_t k);
