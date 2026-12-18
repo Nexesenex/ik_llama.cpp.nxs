@@ -3972,7 +3972,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     // Dropped experts (SER) are skipped by the fused kernel, so their rows in next->data
                     // would stay uninitialized; zero them so they contribute 0 after the weight multiply.
                     if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
-                        CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+                        CUDA_CHECK_OOM(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
                     }
                     ggml_cuda_op_mul_mat_vec_q_id(ctx, next->src[0], &local_src1, ids, &local_dst, nullptr,
                         (const char *)next->src[0]->data, nullptr, src1_quantized.get(), (float *)next->data,
@@ -4610,7 +4610,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             CUDA_CHECK(cudaGetLastError());
 
             if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
-                CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+                CUDA_CHECK_OOM(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
             }
             ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)down_ids.get(), down_quantized.get());
             return i + 1;
@@ -4680,7 +4680,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in next->data
             // are not written by the mmq kernel; zero them so they contribute 0 after the weight multiply.
             if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
-                CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+                CUDA_CHECK_OOM(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
             }
             //ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)ids_device.get(), nullptr);
             ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, nullptr, nullptr);
