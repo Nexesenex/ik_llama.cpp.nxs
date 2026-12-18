@@ -3643,27 +3643,31 @@ static inline bool prepare_row_mappigs(ggml_backend_cuda_context& ctx, int64_t n
 }
 
 template <typename src_t, bool row_warp>
-static __global__ void k_mul_mat_id_thin(int ne00, int ne01, int channels,
+static __global__ void k_mul_mat_id_thin(int ne00, int ne01, int ne02, int channels,
         const char * x, const char * y, const char * ids, char * z,
         size_t nb01, size_t nb02, size_t nb11, size_t nb12, size_t nbi0, size_t nbi1, size_t nb1, size_t nb2) {
     const int slot  = blockIdx.y;
     const int token = blockIdx.z;
     const int expert = *(const int *)(ids + size_t(token)*nbi1 + size_t(slot)*nbi0);
+    const bool valid = expert >= 0 && expert < ne02;
     const float * a = (const float *)(y + size_t(slot%channels)*nb11 + size_t(token)*nb12);
     float * dst = (float *)(z + size_t(token)*nb2 + size_t(slot)*nb1);
     if constexpr (row_warp) {
         const int r = blockIdx.x*(blockDim.x/WARP_SIZE) + threadIdx.x/WARP_SIZE;
         if (r >= ne01) return;
-        const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
+        const src_t * row = (const src_t *)(x + size_t(valid ? expert : 0)*nb02 + size_t(r)*nb01);
         float sum = 0;
-        for (int i = threadIdx.x % WARP_SIZE; i < ne00; i += WARP_SIZE) {
-            sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+        if (valid) {
+            for (int i = threadIdx.x % WARP_SIZE; i < ne00; i += WARP_SIZE) {
+                sum += ggml_cuda_cast<float, src_t>(row[i]) * a[i];
+            }
         }
         sum = warp_reduce_sum(sum);
         if (threadIdx.x % WARP_SIZE == 0) dst[r] = sum;
     } else {
         const int r = blockIdx.x*blockDim.x + threadIdx.x;
         if (r >= ne01) return;
+        if (!valid) { dst[r] = 0; return; }
         const src_t * row = (const src_t *)(x + size_t(expert)*nb02 + size_t(r)*nb01);
         float sum = 0;
         for (int i = 0; i < ne00; ++i) {
@@ -3677,6 +3681,7 @@ static bool ggml_cuda_mul_mat_id_thin_ok(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const int rank = std::min((int) src0->ne[0], (int) src0->ne[1]);
     return dst->op_params[10] && (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+        dst->src[1]->type == GGML_TYPE_F32 && src0->nb[0] == ggml_type_size(src0->type) &&
         rank <= 128 && rank*(int) dst->src[2]->ne[1] <= 16384;
 }
 
@@ -3689,7 +3694,7 @@ static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tens
     const int per_block = row_warp ? nth/WARP_SIZE : nth;
     const dim3 grid(((int) src0->ne[1] + per_block - 1)/per_block, ids->ne[0], ids->ne[1]);
     auto launch = [&](auto kernel) {
-        kernel<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], src1->ne[1],
+        kernel<<<grid, nth, 0, ctx.stream()>>>(src0->ne[0], src0->ne[1], src0->ne[2], src1->ne[1],
             (const char *)src0->data, (const char *)src1->data, (const char *)ids->data, (char *)dst->data,
             src0->nb[1], src0->nb[2], src1->nb[1], src1->nb[2], ids->nb[0], ids->nb[1], dst->nb[1], dst->nb[2]);
     };

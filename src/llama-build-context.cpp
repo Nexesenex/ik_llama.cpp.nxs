@@ -1428,7 +1428,8 @@ static ggml_tensor * add_lora_mm_id(llama_context & lctx, ggml_context * ctx0, g
             if (!cpu_factors) break;
         }
         ggml_tensor * ab_cur;
-        if (!cpu_factors || !b_host || ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
+        if (!cpu_factors || !b_host || (cur->ne[1] != 1 && cur->ne[1] != S) ||
+            ggml_row_size(lora->a->type, K*r) != lora->a->nb[2] || ggml_row_size(lora->b->type, r*M) != lora->b->nb[2] ||
             2*sizeof(float)*S*T*ggml_blck_size(lora->a->type) >= E*ggml_type_size(lora->a->type)) {
             const bool scale_first = lora->b->type == GGML_TYPE_F32;
             ab_cur = name(ggml_mul_mat_id(ctx0, lora->a, cur, ids), "lora_a");
@@ -1634,7 +1635,8 @@ static inline ggml_prec llm_build_ffn_prec(const llama_model & model) {
 
 static bool has_up_gate_lora(const llama_context & lctx, ggml_tensor * up, ggml_tensor * gate) {
     for (const auto & it : lctx.lora_adapters) {
-        if ((up && it.first->get_weight(up)) || (gate && it.first->get_weight(gate))) return true;
+        if ((up && (it.first->get_weight(up) || (up->view_src && it.first->get_weight(up->view_src)))) ||
+            (gate && (it.first->get_weight(gate) || (gate->view_src && it.first->get_weight(gate->view_src))))) return true;
     }
     return false;
 }
@@ -1705,7 +1707,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
             if (can_fuse_up_gate(split_u, split_g)) {
-                if (lctx.model.nt_exact_cols(split_u) || lctx.model.nt_exact_cols(split_g)) {
+                if (lctx.model.nt_exact_cols(split_u) || lctx.model.nt_exact_cols(split_g) || has_up_gate_lora(lctx, up, gate)) {
                     auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
                     cb(up_cur, "ffn_up_nt", il);
                     auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
