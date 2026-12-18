@@ -185,6 +185,59 @@ static void launch_mmq_ids_helper_for_n_expert_used(
     }
 }
 
+// Zero only the dst rows whose routed expert was dropped (SER marks them with -1 in ids).
+// This replaces a full-tensor memset before mul_mat_id: the compute kernels write every
+// non-dropped row, so when no expert is dropped (the common prompt-processing case) this
+// only scans the ids and writes nothing. Returns false on unsupported shapes/layouts so
+// the caller can fall back to a plain memset.
+static __global__ void mmq_id_zero_dropped_rows(
+        float * __restrict__ dst, const int32_t * __restrict__ ids,
+        const int64_t ne0, const int64_t s1, const int64_t s2, const int64_t si1,
+        const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens) {
+
+    const int64_t slot = blockIdx.x*(int64_t)blockDim.x + threadIdx.x;
+    if (slot >= n_expert_used*n_tokens) {
+        return;
+    }
+
+    const int64_t it  = slot / n_expert_used;
+    const int64_t iex = slot - it*n_expert_used;
+
+    const int32_t expert = ids[it*si1 + iex];
+    if (expert >= 0 && expert < n_experts) {
+        return;
+    }
+
+    float * row = dst + it*s2 + iex*s1;
+    for (int64_t j = 0; j < ne0; ++j) {
+        row[j] = 0.0f;
+    }
+}
+
+bool ggml_cuda_zero_mmq_id_dropped_rows(ggml_tensor * dst, const ggml_tensor * ids, const int64_t n_experts, cudaStream_t stream) {
+    if (dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        dst->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        ids->ne[0] <= 0 || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    const int64_t n_expert_used = ids->ne[0];
+    const int64_t n_tokens      = ids->ne[1];
+
+    if (dst->ne[1] != n_expert_used || dst->ne[2] != n_tokens) {
+        return false;
+    }
+
+    const int64_t n_slots = n_expert_used*n_tokens;
+    const int blocks = (n_slots + 255)/256;
+    mmq_id_zero_dropped_rows<<<blocks, 256, 0, stream>>>(
+            (float *) dst->data, (const int32_t *) ids->data,
+            dst->ne[0], (int64_t) dst->nb[1]/sizeof(float), (int64_t) dst->nb[2]/sizeof(float),
+            (int64_t) ids->nb[1]/sizeof(int32_t), n_experts, n_expert_used, n_tokens);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 static void ggml_cuda_mul_mat_q_switch_type_id(ggml_backend_cuda_context & ctx, const mmq_args_id & args, cudaStream_t stream) {
     switch (args.type_x) {
         case GGML_TYPE_Q4_0:

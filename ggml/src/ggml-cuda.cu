@@ -3912,7 +3912,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         return add;
     }
 
-    CUDA_CHECK_OOM(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+    // Only SER-dropped rows are left unwritten by the kernels below; zero just those
+    // instead of memsetting the whole tensor (falls back to memset on other layouts).
+    if (!ggml_cuda_zero_mmq_id_dropped_rows(dst, ids, src0->ne[2], ctx.stream())) {
+        CUDA_CHECK_OOM(cudaMemsetAsync((char *)dst->data, 0, ggml_nbytes(dst), ctx.stream()));
+    }
 
     if (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_quantized(src0->type) &&
@@ -3967,7 +3971,9 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     local_dst.data = next->data;
                     // Dropped experts (SER) are skipped by the fused kernel, so their rows in next->data
                     // would stay uninitialized; zero them so they contribute 0 after the weight multiply.
-                    CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+                    if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
+                        CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+                    }
                     ggml_cuda_op_mul_mat_vec_q_id(ctx, next->src[0], &local_src1, ids, &local_dst, nullptr,
                         (const char *)next->src[0]->data, nullptr, src1_quantized.get(), (float *)next->data,
                         0, src0->ne[1], 1, src1_padded_col_size, stream);
@@ -4624,7 +4630,9 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             next->src[0]->type != GGML_TYPE_IQ3_KS_R16 && ggml_cuda_should_use_mmq(next->src[0]->type, cc, src1->ne[2])) {
             // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in next->data
             // are not written by the mmq kernel; zero them so they contribute 0 after the weight multiply.
-            CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+            if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
+                CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+            }
             //ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)ids_device.get(), nullptr);
             ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, nullptr, nullptr);
             return i+1;
