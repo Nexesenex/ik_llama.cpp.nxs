@@ -157,6 +157,18 @@ if (GGML_MUSA)
 endif()
 
 if (GGML_OPENMP)
+    if (WIN32)
+        # MSVC 14.53+ ships its own LLVM OpenMP runtime (libomp.lib ->
+        # libomp140.x86_64.dll, in the Redist dir / System32). Prefer it over
+        # the compiler-tree libomp so the runtime CRT generation matches.
+        set(_ggml_omp_arch x64)
+        if (CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
+            set(_ggml_omp_arch arm64)
+        endif()
+        if (DEFINED ENV{VCToolsInstallDir} AND EXISTS "$ENV{VCToolsInstallDir}lib/${_ggml_omp_arch}/libomp.lib")
+            set(OpenMP_libomp_LIBRARY "$ENV{VCToolsInstallDir}lib/${_ggml_omp_arch}/libomp.lib" CACHE FILEPATH "OpenMP runtime library" FORCE)
+        endif()
+    endif()
     find_package(OpenMP)
     if (OpenMP_FOUND)
         message(STATUS "OpenMP found")
@@ -1594,6 +1606,31 @@ add_library(ggml
             ${GGML_SOURCES_IQK}       ${GGML_HEADERS_IQK}
             ${GGML_SOURCES_CANN}      ${GGML_HEADERS_CANN}
             )
+
+if (WIN32 AND GGML_OPENMP AND OpenMP_FOUND)
+    # Copy the OpenMP runtime beside ggml.dll so shared builds run without the
+    # compiler's bin dir on PATH (the import lib is found, the DLL is not deployed).
+    # LLVM layout: <libomp.lib dir>/../bin/libomp.dll.
+    # MSVC 14.53+ layout: libomp140[.d].<arch>.dll in the Redist debug_nonredist dir.
+    get_filename_component(_ggml_omp_lib_dir "${OpenMP_libomp_LIBRARY}" DIRECTORY)
+    set(_ggml_omp_dlls "")
+    if (EXISTS "${_ggml_omp_lib_dir}/../bin/libomp.dll")
+        list(APPEND _ggml_omp_dlls "${_ggml_omp_lib_dir}/../bin/libomp.dll")
+    endif()
+    if (DEFINED ENV{VCToolsInstallDir})
+        file(GLOB _ggml_omp_redist_dlls
+            "$ENV{VCToolsInstallDir}../Redist/MSVC/*/debug_nonredist/${_ggml_omp_arch}/Microsoft.VC145.OpenMP.LLVM/libomp140.${_ggml_omp_arch}.dll"
+            "$ENV{VCToolsInstallDir}../Redist/MSVC/*/debug_nonredist/${_ggml_omp_arch}/Microsoft.VC145.OpenMP.LLVM/libomp140d.${_ggml_omp_arch}.dll")
+        list(APPEND _ggml_omp_dlls ${_ggml_omp_redist_dlls})
+    endif()
+    foreach(_ggml_omp_dll IN LISTS _ggml_omp_dlls)
+        add_custom_command(TARGET ggml POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${_ggml_omp_dll}"
+                "$<TARGET_FILE_DIR:ggml>"
+            COMMENT "Copying OpenMP runtime beside ggml.dll")
+    endforeach()
+endif()
 
 if (GGML_NUMA_SHARD)
     target_sources(ggml PRIVATE ../include/ggml-numa.h ggml-numa-impl.h ggml-numa.c)
