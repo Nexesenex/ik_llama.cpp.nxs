@@ -2702,7 +2702,12 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, ggml_backend_sche
             }
         } else {
             ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(s_l[il]->buffer);
-            // with -nkvo the state is in RAM, but the snapshots are written on the GPU and the scheduler does not copy a source back
+            // The per-step snapshots are written by the layer's own ops (ssm_conv into per_step_conv, the
+            // delta-net op into per_step_ssm) as side outputs, so they must live where those ops run. With
+            // -nkvo s_l is a host buffer while the ops run on the GPU next to the layer's weights; the
+            // scheduler would hand the ops copies and the snapshots would never reach the host tensors.
+            // Upstream #3333 places them via ssm_norm when the DELTA_NET backend runs on the GPU; keep
+            // that gate, and fall back to ssm_conv1d for layers without ssm_norm (PR 3207 origin intent).
             auto norm = model.layers[il].ssm_norm;
             if (norm && ggml_backend_buffer_is_host(s_l[il]->buffer) && !ggml_backend_buffer_is_host(norm->buffer)) {
                 ggml_tensor op = {};
@@ -2711,6 +2716,9 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, ggml_backend_sche
                 if (backend && ggml_backend_supports_op(backend, &op)) {
                     buft = ggml_backend_buffer_get_type(norm->buffer);
                 }
+            } else if (!norm && il < model.layers.size() && model.layers[il].ssm_conv1d && model.layers[il].ssm_conv1d->buffer &&
+                !model.layers[il].ssm_conv1d->extra && s_l[il]->buffer && ggml_backend_buffer_is_host(s_l[il]->buffer)) {
+                buft = ggml_backend_buffer_get_type(model.layers[il].ssm_conv1d->buffer);
             }
             buft_layers[buft].push_back({{il, -1}, buft});
         }
@@ -2839,7 +2847,7 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync,
-        std::vector<ggml_host_copy_range> * host_copies) {
+        std::vector<ggml_host_copy_range> * host_copies, bool & sched_synced) {
     if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
         ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
         ggml_backend_buffer_is_host(per_step_conv->buffer)) {
@@ -2859,6 +2867,26 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
         return;
     }
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
+    // The snapshots may sit in another buffer type than s_l (per_step_alloc places them with the layer's
+    // weights, s_l is in host memory with -nkvo). The source views carry the snapshot's own buffer, and a copy
+    // across buffer types, or into a row no backend claims (CUDA_Host), is generic after the scheduler syncs.
+    const auto s_buft  = s_l->buffer ? ggml_backend_buffer_get_type(s_l->buffer) : nullptr;
+    const bool same_buf = s_buft && per_step_ssm->buffer && per_step_conv->buffer &&
+        ggml_backend_buffer_get_type(per_step_ssm->buffer) == s_buft &&
+        ggml_backend_buffer_get_type(per_step_conv->buffer) == s_buft;
+    const bool generic  = dst_backend == nullptr || !same_buf;
+    if (generic && !sched_synced) {
+        ggml_backend_sched_synchronize(sched);
+        sched_synced = true;
+    }
+    auto copy = [&](ggml_tensor * src, ggml_tensor * dst) {
+        if (generic) {
+            ggml_backend_tensor_copy(src, dst);
+        } else {
+            ggml_backend_tensor_copy_async(dst_backend, dst_backend, src, dst);
+            backends_to_sync.insert(dst_backend);
+        }
+    };
     auto dst = *s_l;
     const size_t slot_off = slot * dst.nb[1];
     dst.ne[0] = ssm_bytes/sizeof(float);
@@ -2866,15 +2894,16 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
     dst.nb[1] = dst.nb[2] = dst.nb[3] = ssm_bytes + conv_bytes;
     dst.data  = (char *)s_l->data + slot_off + conv_bytes;
     auto src = dst;
+    src.buffer = per_step_ssm->buffer;
     src.data = (char *)per_step_ssm->data + (size_t)step * ssm_bytes;
-    ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
-    backends_to_sync.insert(dst_backend);
+    copy(&src, &dst);
 
     dst.data  = (char *)s_l->data + slot_off;
     dst.ne[0] = conv_bytes/sizeof(float);
     src = dst;
+    src.buffer = per_step_conv->buffer;
     src.data = (char *)per_step_conv->data + (size_t)step * conv_bytes;
-    ggml_backend_tensor_copy_async(dst_backend, dst_backend, &src, &dst);
+    copy(&src, &dst);
 }
 
 bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data ckpt_type, int step, uint32_t slot) {
@@ -2885,6 +2914,15 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     }
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
+    // a row with no resolvable backend is copied generically, outside any stream;
+    // drain queued work once so the copy cannot race an in-flight graph
+    bool sched_synced = false;
+    auto sync_sched_once = [&]() {
+        if (!sched_synced) {
+            ggml_backend_sched_synchronize(sched);
+            sched_synced = true;
+        }
+    };
     // host-resident states are collected and copied at once, in parallel, after the loop
     std::vector<ggml_host_copy_range> host_copies;
     const uint32_t n_layer = (uint32_t) s_l.size();
@@ -2912,7 +2950,10 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         src.nb[1] = src.nb[2] = src.nb[3] = (size_t) ple_dim * esz;
         dst.nb[1] = dst.nb[2] = dst.nb[3] = (size_t) ple_dim * esz;
         auto backend = ggml_backend_sched_get_tensor_backend(sched, state);
-        if (backend == nullptr) {
+        const bool same_buf = snapshot->buffer && state->buffer &&
+            ggml_backend_buffer_get_type(snapshot->buffer) == ggml_backend_buffer_get_type(state->buffer);
+        if (backend == nullptr || !same_buf) {
+            sync_sched_once();
             ggml_backend_tensor_copy(&src, &dst);
         } else {
             ggml_backend_tensor_copy_async(backend, backend, &src, &dst);
@@ -2936,7 +2977,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                 (size_t) ckpt.per_step_max_allocated * sizeof(float);
             restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                 s_l[il], per_step_ssm.front(), per_step_conv.front(),
-                backends_to_sync, &host_copies);
+                backends_to_sync, &host_copies, sched_synced);
         } else {
             auto split_sl = (const ggml_split_tensor_t *) s_l[il]->extra;
             for (int id = 0; id < split_sl->n_device; ++id) {
@@ -2950,7 +2991,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                     (size_t) ckpt.per_step_max_allocated * sizeof(float);
                 restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                     split_sl->splits[id], (ggml_tensor *) per_step_ssm_tensor,
-                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync, nullptr);
+                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync, nullptr, sched_synced);
             }
         }
     }
