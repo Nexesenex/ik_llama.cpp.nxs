@@ -4544,10 +4544,26 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         ggml_cuda_pool_alloc<char> dst_up_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
         ggml_cuda_pool_alloc<char> dst_gate_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
 
-        // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in the
-        // contiguous dst are not written by the mmq kernels; zero them so they contribute 0.
-        CUDA_CHECK(cudaMemsetAsync(dst_up_contiguous.get(),   0, sizeof(float)*ggml_nelements(dst), stream));
-        CUDA_CHECK(cudaMemsetAsync(dst_gate_contiguous.get(), 0, sizeof(float)*ggml_nelements(dst), stream));
+        // The fused down-projection path below quantizes silu(gate) * up on the fly and
+        // only ever reads the compact (non-dropped) rows of these buffers, so their
+        // dropped rows never need zeroing when it is taken.
+        const bool fuse_down_quant = !dst->src[4] && !dst->src[5] &&
+            (ggml_unary_op) dst->op_params[0] == GGML_UNARY_OP_SILU &&
+            next && !hada && next->op == GGML_OP_MUL_MAT_ID && next->src[1] == dst &&
+            ggml_is_quantized(next->src[0]->type) &&
+            next->src[0]->type != GGML_TYPE_IQ4_NT && next->src[0]->type != GGML_TYPE_IQ3_NT &&
+            next->src[0]->type != GGML_TYPE_IQ3_KS_R16 &&
+            ggml_cuda_should_use_mmq(next->src[0]->type, cc, dst->ne[2]) &&
+            !ggml_cuda_can_mul_mat_nvfp4_id(next->src[0], dst, cc) &&
+            ggml_cuda_can_compute_row_ids(ctx.device, dst->ne[2]) &&
+            dst->ne[3] == 1;
+
+        if (!fuse_down_quant) {
+            // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in the
+            // contiguous dst are not written by the mmq kernels; zero them so they contribute 0.
+            CUDA_CHECK(cudaMemsetAsync(dst_up_contiguous.get(),   0, sizeof(float)*ggml_nelements(dst), stream));
+            CUDA_CHECK(cudaMemsetAsync(dst_gate_contiguous.get(), 0, sizeof(float)*ggml_nelements(dst), stream));
+        }
 
         dst_row.data = dst_up_contiguous.get();
         multiply(src0_1);
@@ -4565,6 +4581,39 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                     (float *)dst_row.data, dst_row.ne[0], dst_row.ne[1], dst_row.ne[2], dst_row.ne[0], dst_row.ne[1],
                     dst_row.nb[1], dst_row.nb[2], dst->src[5]->nb[1], ids->nb[1], stream);
             CUDA_CHECK_OOM(cudaGetLastError());
+        }
+
+        if (fuse_down_quant) {
+            // Fused prompt-processing path: quantize silu(gate) * up straight into the
+            // down-projection input instead of materializing the activation tensor with
+            // a separate kernel plus a second gathered-quantize pass over it. The gate
+            // and up buffers share the dst layout, so the down row ids use the same
+            // addressing ggml_cuda_mul_mat_q_id would derive for dst as its src1.
+            const float limit = *((const float *)(dst->op_params + 1));
+            const int64_t ne11_flat_down = dst->ne[2]*ids->ne[0];
+            ggml_cuda_pool_alloc<int32_t> down_ids(ctx.pool(), 2*ne11_flat_down + next->src[0]->ne[2] + 1);
+            auto * down_ids_src1 = down_ids.get();
+            auto * down_ids_dst  = down_ids_src1 + ne11_flat_down;
+            auto * down_bounds   = down_ids_dst + ne11_flat_down;
+            compute_row_ids((const int32_t *)ids->data, down_ids_src1, down_ids_dst, down_bounds,
+                    next->src[0]->ne[2], dst->ne[2], ids->ne[0], dst->ne[1],
+                    dst->nb[1], dst->nb[2], ids->nb[1], stream);
+
+            const int64_t ne10_down_padded = GGML_PAD(dst->ne[0], MATRIX_ROW_PADDING);
+            ggml_cuda_pool_alloc<char> down_quantized(ctx.pool());
+            down_quantized.alloc(ne11_flat_down*ne10_down_padded * sizeof(block_q8_1)/QK8_1 +
+                    get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq));
+            quantize_mmq_q8_1_cuda_id_silu_mul((const float *)dst_gate_contiguous.get(), (const float *)dst_up_contiguous.get(),
+                    down_ids_src1, down_quantized.get(), next->src[0]->type, limit,
+                    dst->ne[0], dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), dst->nb[3]/sizeof(float),
+                    ne10_down_padded, ne11_flat_down, 1, 1, stream);
+            CUDA_CHECK(cudaGetLastError());
+
+            if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
+                CUDA_CHECK(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
+            }
+            ggml_cuda_mul_mat_q_id(ctx, next->src[0], dst, ids, next, (char *)down_ids.get(), down_quantized.get());
+            return i + 1;
         }
 
         auto unary_op = (ggml_unary_op)dst->op_params[0];
