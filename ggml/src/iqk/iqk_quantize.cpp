@@ -7448,6 +7448,142 @@ void vec_dot_q6_0_r4_q8_0(int n, float * s, size_t bs, const void * vx, size_t b
 }
 
 //
+// ========================================= q6_1_r4
+//
+void quantize_row_q6_1_r4_ref(const float * x, block_q6_1_r4  * y, int64_t k) {
+    // we assume we are called with 4 rows
+    quantize_q6_1_r4(x, (void *)y, 4, k/4, nullptr, nullptr);
+}
+
+void quantize_row_q6_1_r4(const float * x, void * y, int64_t k) {
+    // we assume we are called with 4 rows
+    quantize_q6_1_r4(x, y, 4, k/4, nullptr, nullptr);
+}
+
+static inline void convert_q6_1(const block_q6_1& x, uint8_t * L) {
+
+    for (int j = 0; j < QK6_1/2; ++j) {
+        const uint8_t h = x.qh[j%(QK6_1/4)] >> 4*(j/(QK6_1/4));
+        L[j          ] = (x.qs[j] & 0x0F) | ((h << 4) & 0x30);
+        L[j + QK6_1/2] = (x.qs[j] >>   4) | ((h << 2) & 0x30);
+    }
+}
+
+static void repack_q6_1(int nrows, int n_per_row, const block_q6_1 * x, block_q6_1_r4 * y, [[maybe_unused]] bool online) {
+    GGML_ASSERT(nrows%4 == 0);
+    GGML_ASSERT(n_per_row%QK6_1 == 0);
+    int nblock = n_per_row/QK6_1;
+    const block_q6_1 * x4[4];
+    uint8_t L[QK6_1];
+    for (int row = 0; row < nrows; row += 4) {
+        for (int k = 0; k < 4; ++k) x4[k] = x + nblock*k;
+        for (int ib = 0; ib < nblock; ++ib) {
+            std::memset(y[ib].qh, 0, QK6_1);
+            for (int k = 0; k < 4; ++k) {
+                y[ib].d[k] = x4[k][ib].d;
+                y[ib].m[k] = x4[k][ib].m;
+                convert_q6_1(x4[k][ib], L);
+                for (int l = 0; l < 4; ++l) {
+                    int l1 = 4*(l/2) + 16*(l%2), l2 = l1 + 8;
+                    for (int i = 0; i < 4; ++i) {
+                        y[ib].qs[4*k+i+16*l] = (L[i + l1] & 0xf) | ((L[i + l2] & 0xf) << 4);
+                        y[ib].qh[4*k+i+16*(l%2)] |= ((L[i + l1] >> 4) | ((L[i + l2] >> 4) << 4)) << 2*(l/2);
+                    }
+                }
+            }
+        }
+        x += 4*nblock;
+        y += nblock;
+    }
+}
+
+// Exported thin wrapper so external tests can drive the static repack directly
+// (mirrors iqk_test_repack_q6_0 above).
+extern "C" void iqk_test_repack_q6_1(int nrows, int n_per_row, const block_q6_1 * x, block_q6_1_r4 * y) {
+    repack_q6_1(nrows, n_per_row, x, y, false);
+}
+
+size_t quantize_q6_1_r4(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix,
+        const quantize_user_data * user_data) {
+    GGML_ASSERT(nrows%4 == 0);
+    auto row_size_0 = ggml_row_size(GGML_TYPE_Q6_1, n_per_row);
+    std::vector<char> qtmp(4*row_size_0);
+    char * qrow = (char *)dst;
+    QHelper helper(imatrix, user_data, n_per_row, 32);
+    auto q_func = [] (const float * x, void * vy, int n_per_row, const float * imatrix,
+            [[maybe_unused]] const quantize_user_data * user_data) {
+        quantize_q6_1(x, (char *)vy, 1, n_per_row, imatrix, user_data);
+    };
+    for (int row = 0; row < nrows; row += 4) {
+        helper.quantize(4, src, qtmp.data(), row_size_0, q_func);
+        repack_q6_1(4, n_per_row, (const block_q6_1 *)qtmp.data(), (block_q6_1_r4 *)qrow, false);
+        src += 4*n_per_row;
+        qrow += 4*row_size_0;
+    }
+    return nrows*row_size_0;
+}
+
+void dequantize_row_q6_1_r4(const block_q6_1_r4 * x, float * y, int64_t k) {
+    // we assume we are called with 4 rows (scalar reference; mirrors the
+    // scalar branch of dequantize_row_q6_0_r4 with per-row d and m)
+    int n_per_row = (int)(k/4);
+    int nb = n_per_row/QK6_1;
+    float * yk[4];
+    for (int k = 0; k < 4; ++k) yk[k] = y + (int64_t)k*n_per_row;
+    for (int ib = 0; ib < nb; ++ib) {
+        for (int k = 0; k < 4; ++k) {
+            float d = GGML_FP16_TO_FP32(x[ib].d[k]);
+            float m = GGML_FP16_TO_FP32(x[ib].m[k]);
+            for (int l = 0; l < 4; ++l) {
+                int ll = 16*(l%2) + 4*(l/2);
+                for (int i = 0; i < 4; ++i) {
+                    yk[k][QK6_1*ib+i+ll+0] = d * ((x[ib].qs[4*k+i+16*l] & 0xf) | (((x[ib].qh[4*k+i+16*(l%2)] >> (2*(l/2)+0)) & 3) << 4)) + m;
+                    yk[k][QK6_1*ib+i+ll+8] = d * ((x[ib].qs[4*k+i+16*l] >> 4) | (((x[ib].qh[4*k+i+16*(l%2)] >> (2*(l/2)+4)) & 3) << 4)) + m;
+                }
+            }
+        }
+    }
+}
+
+void vec_dot_q6_1_r4_q8_0(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
+    // Generic ggml mul_mat calls vec_dot once per 4-row interleaved group
+    // (trait nrows == 4): s[k*bs] receives row k's dot product with the
+    // shared Q8_0 activation row vy. Callers that cannot satisfy that
+    // contract (odd row counts forced to nrc == 1, mul_mat_id) abort here
+    // instead of silently reading the interleaved layout as plain rows;
+    // there is no IQK GEMM kernel for Q6_1_R4 yet.
+    GGML_ASSERT(nrc == 4);
+    GGML_ASSERT(n%QK6_1 == 0);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    const block_q6_1_r4 * x = (const block_q6_1_r4 *)vx;
+    const block_q8_0 * y = (const block_q8_0 *)vy;
+    const int nb = n / QK6_1;
+    float sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int ib = 0; ib < nb; ++ib) {
+        const float dy = GGML_FP16_TO_FP32(y[ib].d);
+        for (int k = 0; k < 4; ++k) {
+            const float d = GGML_FP16_TO_FP32(x[ib].d[k]);
+            const float m = GGML_FP16_TO_FP32(x[ib].m[k]);
+            float acc = 0.0f;
+            for (int l = 0; l < 4; ++l) {
+                const int ll = 16*(l%2) + 4*(l/2);
+                for (int i = 0; i < 4; ++i) {
+                    const int qlo = (x[ib].qs[4*k+i+16*l] & 0xf) | (((x[ib].qh[4*k+i+16*(l%2)] >> (2*(l/2)+0)) & 3) << 4);
+                    const int qhi = (x[ib].qs[4*k+i+16*l] >> 4) | (((x[ib].qh[4*k+i+16*(l%2)] >> (2*(l/2)+4)) & 3) << 4);
+                    acc += (d*qlo + m) * (dy*y[ib].qs[ll+i]);
+                    acc += (d*qhi + m) * (dy*y[ib].qs[ll+8+i]);
+                }
+            }
+            sum[k] += acc;
+        }
+    }
+    for (int k = 0; k < 4; ++k) {
+        s[k*bs] = sum[k];
+    }
+}
+
+//
 // ========================================= iq4_xs_r8
 //
 

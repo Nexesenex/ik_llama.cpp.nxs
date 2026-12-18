@@ -16588,9 +16588,6 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                 VALIDATE_ROW_DATA_DM_F16_IMPL(block_q6_1, data, nb, d, m);
             } break;
         case GGML_TYPE_Q6_1_R4: break;
-            {
-                VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_q4_0x4, data, nbytes / sizeof(block_q4_0x4), 4);
-            } break;
 
         case GGML_TYPE_I8:
         case GGML_TYPE_I16:

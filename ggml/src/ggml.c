@@ -1000,12 +1000,12 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .blck_size                = QK6_1,
         .type_size                = sizeof(block_q6_1),
         .is_quantized             = true,
-        .to_float                 = NULL, // TODO: repacked Q6_1 kernels
-        .from_float               = NULL,
-        .from_float_ref           = NULL,
-        .vec_dot                  = NULL,
-        .vec_dot_type             = GGML_TYPE_Q8_1,
-        .nrows                    = 1,
+        .to_float                 = (ggml_to_float_t) dequantize_row_q6_1_r4,
+        .from_float               = quantize_row_q6_1_r4,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_q6_1_r4_ref,
+        .vec_dot                  = vec_dot_q6_1_r4_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 4,
         .row_meta_size            = 0,
     },
     [GGML_TYPE_Q8_0] = {
@@ -38094,6 +38094,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q4_0_R8: result = quantize_q4_0_r8(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_Q5_0_R4: result = quantize_q5_0_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_Q6_0_R4: result = quantize_q6_0_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
+        case GGML_TYPE_Q6_1_R4: result = quantize_q6_1_r4(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_Q8_0_R8: result = quantize_q8_0_r8(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_Q8_0_R16:result = quantize_q8_0_r16(src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
         case GGML_TYPE_MXFP4:   result = quantize_mxfp4  (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix, user_data); break;
