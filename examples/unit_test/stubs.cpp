@@ -15,118 +15,17 @@
 #include "ggml.h"
 #include "ggml-common.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "iqk/iqk_quantize.h"
 
 extern "C" {
 
-// ---- quantize / dequantize entry points referenced but unused by the test ----
-void   quantize_iq2_s (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq2_xs (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq2_xxs(const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq3_xxs(const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq4_nl (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq4_xs (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q2_0  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q2_K  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q3_K  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q4_0  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q4_K  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q5_0  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q5_K  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q6_0  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q6_K  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_q8_0  (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
-void   quantize_iq3_s (const float *, void *, int64_t, int64_t, const float *, const struct quantize_user_data *) {}
+// quantize_* entry points and iq1s/iq1m process helpers are the real
+// ggml-quants.c definitions, linked directly (see CMakeLists): iqk_quantize.cpp's
+// chunk wrappers call quantize_q6_1 / quantize_pq2_0 / quantize_ptq1_0 from there.
 
-// iq1s / iq1m reference helpers (unused by the test)
-void iq1s_process_1block(const uint8_t *, float *, const float *, int, int, const uint8_t *) {}
-void iq1m_process_1block(const uint8_t *, float *, const float *, int, int, const uint8_t *) {}
-
-// Prism ternary reference quantizers (PQ2_0 / PTQ1_0).
-// Mirrors ggml-quants.c (origin b25a013d029 Prism ternary #2550).
-// The standalone unit_test inlines ggml/src/iqk/iqk_quantize.cpp, whose
-// quantize_row_pq2_0_r8 / quantize_row_ptq1_0_r8 call these refs. They are
-// not exercised by the test, but must link. Keep in sync with ggml-quants.c.
-void quantize_row_pq2_0_ref(const float * GGML_RESTRICT x, block_pq2_0 * GGML_RESTRICT y, int64_t k) {
-    static const int qk = QK_PQ2_0;
-
-    assert(k % qk == 0);
-
-    const int nb = (int)(k / qk);
-
-    for (int i = 0; i < nb; i++) {
-        float amax = 0.0f;
-        for (int j = 0; j < qk; j++) {
-            const float a = fabsf(x[i*qk + j]);
-            if (a > amax) amax = a;
-        }
-        const float d  = amax;
-        const float id = d > 0.0f ? 1.0f / d : 0.0f;
-
-        y[i].d = GGML_FP32_TO_FP16(d);
-
-        memset(y[i].qs, 0, sizeof(y[i].qs));
-
-        for (int j = 0; j < qk; ++j) {
-            const float w = x[i*qk + j];
-            int q = (int)roundf(w * id) + 1;
-            if (q < 0) q = 0;
-            if (q > 3) q = 3;
-            y[i].qs[j / 4] |= ((uint8_t)q << ((j % 4) * 2));
-        }
-    }
-}
-
-void quantize_row_ptq1_0_ref(const float * GGML_RESTRICT x, block_ptq1_0 * GGML_RESTRICT y, int64_t k) {
-    static const size_t ptq1_0_stages[2] = {16, 8};
-
-    assert(k % QK_PTQ1_0 == 0);
-    const int64_t nb = k / QK_PTQ1_0;
-
-    for (int64_t i = 0; i < nb; i++) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK_PTQ1_0; j++) {
-            amax = MAX(amax, fabsf(x[j]));
-        }
-
-        const float d  = amax;
-        const float id = d ? 1.0f/d : 0.0f;
-
-        y[i].d = GGML_FP32_TO_FP16(d);
-
-        size_t j = 0;
-        for (size_t s = 0; s < 2; ++s) {
-            const size_t c = ptq1_0_stages[s];
-            for (; j + c <= sizeof(y->qs); j += c) {
-                for (size_t m = 0; m < c; ++m) {
-                    uint8_t q = 0;
-                    for (size_t n = 0; n < 5; ++n) {
-                        int xi = (int)lroundf(x[m + n*c] * id) + 1; // -1, 0, 1 -> 0, 1, 2
-                        q *= 3;
-                        q += (uint8_t)xi;
-                    }
-                    // ceiling division (243 == pow(3, 5))
-                    q = (uint8_t)(((uint16_t)q * 256 + (243 - 1)) / 243);
-                    y[i].qs[j + m] = q;
-                }
-                x += 5*c;
-            }
-        }
-        // 4 elements per byte
-        for (size_t h = 0; h < sizeof(y->qh); ++h) {
-            uint8_t q = 0;
-            for (size_t m = 0; m < 4; ++m) {
-                int xi = (int)lroundf(x[h + m*sizeof(y->qh)] * id) + 1;
-                q *= 3;
-                q += (uint8_t)xi;
-            }
-            q *= 3; // shift the first value to the most significant trit
-            q = (uint8_t)(((uint16_t)q * 256 + (243 - 1)) / 243);
-            y[i].qh[h] = q;
-        }
-        x += 4*sizeof(y->qh);
-    }
-}
+// Prism ternary reference quantizers (PQ2_0 / PTQ1_0) are also the real
+// ggml-quants.c definitions now; the mirrored copies that lived here were removed.
 
 bool ggml_is_contiguous(const struct ggml_tensor * tensor) { (void)tensor; return true; }
 int64_t ggml_nrows(const struct ggml_tensor * tensor) { (void)tensor; return 0; }
@@ -155,6 +54,40 @@ void ggml_abort(const char * file, int line, const char * fmt, ...) {
 // links no ggml library, so mirror ggml.c with the inline conversion macro.
 ggml_fp16_t ggml_fp32_to_fp16(float x) {
     return GGML_FP32_TO_FP16(x);
+}
+
+// ggml-quants.c (linked directly now) also needs the f16<->f32/bf16 entry points
+// and ggml_quantize_init (ggml.c owns them; mirror it). The f32-from-f16 table
+// itself is provided by fp16_table.cpp in this harness; do not redefine it here.
+
+float ggml_fp16_to_fp32(ggml_fp16_t x) {
+    return GGML_FP16_TO_FP32(x);
+}
+
+ggml_bf16_t ggml_fp32_to_bf16(float x) {
+    return GGML_FP32_TO_BF16(x);
+}
+
+// Dispatcher mirroring ggml.c ggml_quantize_init (without the critical section:
+// this harness initializes from a single thread). The impls live in ggml-quants.c.
+void ggml_quantize_init(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS_R4: iq2xs_init_impl(GGML_TYPE_IQ2_XXS); break;
+        case GGML_TYPE_IQ2_XS_R4:  iq2xs_init_impl(GGML_TYPE_IQ2_XS);  break;
+        case GGML_TYPE_IQ2_S_R4:   iq2xs_init_impl(GGML_TYPE_IQ2_S);   break;
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:   iq2xs_init_impl(type); break;
+        case GGML_TYPE_IQ1_M_R4:iq2xs_init_impl(GGML_TYPE_IQ1_M); break;
+        case GGML_TYPE_IQ1_S_R4:iq2xs_init_impl(GGML_TYPE_IQ1_S); break;
+        case GGML_TYPE_IQ3_XXS_R4:
+        case GGML_TYPE_IQ3_XXS: iq3xs_init_impl(256); break;
+        case GGML_TYPE_IQ3_S_R4:
+        case GGML_TYPE_IQ3_S:   iq3xs_init_impl(512); break;
+        default: break;
+    }
 }
 
 // ---- quant trait table: SINGLE source of truth for the standalone harness ----

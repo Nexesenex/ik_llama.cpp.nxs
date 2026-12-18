@@ -11,6 +11,7 @@ add_executable(unit_test
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_kquants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_legacy_quants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_quantize.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/ggml-quants.c
     # Dispatch + fused-MoE entry points (iqk_dequant_type, iqk_convert_repack,
     # iqk_mul_mat_moe, iqk_moe_fused_up_gate) live in iqk_mul_mat.cpp, which
     # needs the remaining kernel tables linked: iquants, iqk_quants, 1bit,
@@ -88,6 +89,7 @@ set(DUMP_GEMM_SRCS
     ../unit_test/fp16_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_gemm_kquants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/iqk/iqk_quantize.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/ggml-quants.c
     # Same dispatch-capable TU set as unit_test above: quantize.cpp's vec_dot
     # wrappers call iqk_mul_mat, which is only defined when iqk_mul_mat.cpp
     # is linked. Both dump variants get the identical set so the VNNI vs
