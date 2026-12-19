@@ -472,7 +472,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
             trim();
             err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         }
-        if (err == cudaErrorMemoryAllocation || err == cudaErrorUnknown) {
+        if (err == cudaErrorMemoryAllocation) {
             throw std::runtime_error("CUDA out of memory in ggml_cuda_pool_leg::alloc");
         }
         CUDA_CHECK(err);
@@ -5999,7 +5999,7 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     ggml_cuda_set_device(cuda_ctx->device);
     cudaError_t err = cudaStreamSynchronize(cuda_ctx->stream());
-    if (err == cudaErrorMemoryAllocation || err == cudaErrorUnknown) {
+    if (err == cudaErrorMemoryAllocation) {
         // A pending kernel may have failed with OOM. Clear the sticky error so
         // the caller can recover instead of aborting in a C API.
         cudaGetLastError();
@@ -6226,7 +6226,7 @@ static bool update_cuda_graph_executable(ggml_backend_cuda_context * cuda_ctx, g
         cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
         if (err != cudaSuccess) {
             cudaGetLastError();
-            if (err == cudaErrorMemoryAllocation || err == cudaErrorUnknown) {
+            if (err == cudaErrorMemoryAllocation) {
                 cuda_ctx->disable_cuda_graphs_due_to_oom = true;
             }
             GGML_CUDA_LOG_WARN("%s: cudaGraphInstantiate failed (%s), disabling CUDA graphs and evaluating directly\n",
@@ -6235,7 +6235,7 @@ static bool update_cuda_graph_executable(ggml_backend_cuda_context * cuda_ctx, g
         }
     } else if (stat != cudaSuccess) {
         cudaGetLastError();
-        if (stat == cudaErrorMemoryAllocation || stat == cudaErrorUnknown) {
+        if (stat == cudaErrorMemoryAllocation) {
             cuda_ctx->disable_cuda_graphs_due_to_oom = true;
         }
         GGML_CUDA_LOG_WARN("%s: cudaGraphExecUpdate failed (%s), disabling CUDA graphs and evaluating directly\n",
@@ -6250,6 +6250,14 @@ static bool update_cuda_graph_executable(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif
 
+// Set when a capture-phase CUDA OOM happens before any node of the current
+// top-level compute ran, and when any node actually executed (directly or via
+// a launched graph). Both accumulate across the splits of one top-level
+// compute and are cleared by ggml_backend_cuda_take_capture_oom(), which
+// llama.cpp calls after every top-level compute.
+static thread_local bool g_cuda_capture_oom = false;
+static thread_local bool g_cuda_nodes_executed = false;
+
 #ifdef USE_CUDA_GRAPH
 static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_cuda_graph * graph) {
     graph->disable_due_to_failed_graph_capture = true;
@@ -6263,6 +6271,7 @@ static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_c
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_is_noop(node)) continue;
+        g_cuda_nodes_executed = true;
         bool ok = ggml_cuda_compute_forward(*cuda_ctx, node, cgraph, i);
         if (!ok) {
             GGML_CUDA_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -6271,9 +6280,6 @@ static void evaluate_graph_directly(ggml_backend_cuda_context * cuda_ctx, ggml_c
     }
 }
 #endif
-
-static thread_local bool g_cuda_capture_oom = false;
-static thread_local bool g_cuda_nodes_executed = false;
 
 static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
     bool & graph_evaluated_or_captured, bool & use_cuda_graph, bool & cuda_graph_update_required) {
@@ -6332,8 +6338,9 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
                     }
                 }
                 use_cuda_graph = false;
-                if (end_err == cudaErrorMemoryAllocation || end_err == cudaErrorUnknown) {
+                if (end_err == cudaErrorMemoryAllocation) {
                     cuda_ctx->disable_cuda_graphs_due_to_oom = true;
+                    if (!g_cuda_nodes_executed) g_cuda_capture_oom = true;
                     throw std::runtime_error("CUDA out of memory");
                 }
                 CUDA_CHECK(end_err);
@@ -6355,7 +6362,7 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
             cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
             if (err != cudaSuccess) {
                 cudaGetLastError();
-                if (err == cudaErrorMemoryAllocation || err == cudaErrorUnknown) {
+                if (err == cudaErrorMemoryAllocation) {
                     cuda_ctx->disable_cuda_graphs_due_to_oom = true;
                 }
                 GGML_CUDA_LOG_WARN("%s: cudaGraphInstantiate failed (%s), disabling CUDA graphs and evaluating directly\n",
@@ -6374,12 +6381,14 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
         cudaError_t launch_err = cudaGraphLaunch(graph->instance, cuda_ctx->stream());
         if (launch_err != cudaSuccess) {
             cudaGetLastError();
-            if (launch_err == cudaErrorMemoryAllocation || launch_err == cudaErrorUnknown) {
+            if (launch_err == cudaErrorMemoryAllocation) {
                 cuda_ctx->disable_cuda_graphs_due_to_oom = true;
+                if (!g_cuda_nodes_executed) g_cuda_capture_oom = true;
                 throw std::runtime_error("CUDA out of memory");
             }
             CUDA_CHECK(launch_err);
         }
+        g_cuda_nodes_executed = true; // the captured graph now runs on the stream
 #else
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
@@ -6387,16 +6396,19 @@ static void evaluate_and_capture_cuda_graph(ggml_backend_cuda_context * cuda_ctx
 }
 
 extern "C" GGML_API GGML_CALL bool ggml_backend_cuda_take_capture_oom(void) {
-    bool v = g_cuda_capture_oom;
+    const bool v = g_cuda_capture_oom && !g_cuda_nodes_executed;
     g_cuda_capture_oom = false;
+    g_cuda_nodes_executed = false;
     return v;
 }
 
 GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
-    g_cuda_capture_oom = false;
-    g_cuda_nodes_executed = false;
+    // Do not reset the capture-OOM flags here: this function runs once per
+    // split, and a later split's capture must still know that earlier splits
+    // of the same top-level compute already executed nodes. The flags are
+    // consumed (and cleared) by ggml_backend_cuda_take_capture_oom().
     ggml_cuda_set_device(cuda_ctx->device);
     cuda_ctx->f8_readers.clear();
 
@@ -6477,8 +6489,9 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
                     ggml_cuda_lock_cv.notify_all();
                 }
             }
-            if (cap_err == cudaErrorMemoryAllocation || cap_err == cudaErrorUnknown) {
+            if (cap_err == cudaErrorMemoryAllocation) {
                 cuda_ctx->disable_cuda_graphs_due_to_oom = true;
+                if (!g_cuda_nodes_executed) g_cuda_capture_oom = true;
                 throw std::runtime_error("CUDA out of memory");
             }
             CUDA_CHECK(cap_err);
@@ -7420,7 +7433,7 @@ GGML_CALL void ggml_backend_cuda_get_device_memory(int device, size_t * free, si
     ggml_cuda_set_device(device);
 
     cudaError_t err = cudaMemGetInfo(free, total);
-    if (err == cudaErrorMemoryAllocation || err == cudaErrorUnknown) {
+    if (err == cudaErrorMemoryAllocation) {
         cudaGetLastError();
         *free = 0;
         *total = 0;

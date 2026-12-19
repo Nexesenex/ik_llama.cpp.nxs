@@ -8675,6 +8675,13 @@ static void llama_graph_compute(
         throw std::runtime_error("graph compute failed");
     }
 
+#ifdef GGML_USE_CUDA
+    // Consume the per-ubatch CUDA OOM flags on success so the next top-level
+    // compute starts clean. On failure they are left for the caller's catch
+    // block, which decides whether retrying the ubatch is safe.
+    (void) ggml_backend_cuda_take_capture_oom();
+#endif
+
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
 }
 
@@ -9578,19 +9585,19 @@ static int llama_decode_internal(
             // resetting the scheduler, otherwise the next attempt can race with
             // them and hit an illegal memory access.
             ggml_backend_sched_synchronize(lctx.sched);
-            // A failure during CUDA graph capture happens before any node runs,
-            // so retrying the ubatch is safe. For non-recurrent models a partial
-            // direct evaluation only touched KV cells, which rollback_kv clears.
-            // For recurrent models a partial direct evaluation may have updated
-            // in-place SSM/conv state, so only retry if the failure was during
-            // capture.
+            // Retry only when no node of this ubatch has run: a CUDA OOM
+            // during graph capture (capture_oom is accumulated across all
+            // splits of the ubatch by the CUDA backend), or a scheduler
+            // allocation failure before any compute. A mid-graph failure may
+            // have updated in-place recurrent/hybrid state that rollback_kv
+            // cannot undo, so it must not be retried.
             bool capture_oom = false;
 #ifdef GGML_USE_CUDA
             capture_oom = ggml_backend_cuda_take_capture_oom();
 #endif
             const bool is_oom = std::string(e.what()).find("out of memory") != std::string::npos;
             const bool alloc_failed = std::string(e.what()).find("graph allocation failed") != std::string::npos;
-            if (is_oom && (!kv_self.recurrent || capture_oom || alloc_failed)) {
+            if (is_oom && (capture_oom || alloc_failed)) {
                 if (halve_ubatch()) {
                     rollback_kv();
                     lctx.reset_scheduler();

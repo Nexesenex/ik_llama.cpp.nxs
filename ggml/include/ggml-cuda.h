@@ -47,8 +47,9 @@ GGML_API GGML_CALL void ggml_backend_cuda_log_set_callback(ggml_log_callback log
 
 GGML_API GGML_CALL void ggml_backend_cuda_invalidate_graphs(const void * model);
 
-// Returns true if the last graph-compute exception happened during CUDA graph
-// capture (before any node executed), and clears the flag.
+// Returns true if a CUDA OOM happened during graph capture before any node
+// of the current top-level compute executed (across all of its splits), and
+// clears both OOM flags for the next top-level compute.
 GGML_API GGML_CALL bool ggml_backend_cuda_take_capture_oom(void);
 GGML_API GGML_CALL void ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 

@@ -89,7 +89,7 @@ void ggml_cuda_error(const char * stmt, const char * func, const char * file, in
 #define CUDA_CHECK_OOM(err)                                                         \
      do {                                                                           \
         auto err_oom_ = (err);                                                      \
-        if (err_oom_ == cudaErrorMemoryAllocation || err_oom_ == cudaErrorUnknown) { \
+        if (err_oom_ == cudaErrorMemoryAllocation) {                                        \
             cudaGetLastError();                                                     \
             throw std::runtime_error("CUDA out of memory");                         \
         }                                                                           \
