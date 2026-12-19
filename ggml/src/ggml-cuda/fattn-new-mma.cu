@@ -2288,7 +2288,19 @@ static inline size_t get_shmem_size(ggml_backend_cuda_context & ctx) {
 
 template <int DKQ, int DV, int ncols1, int ncols2, bool use_sparse, bool is_mla, bool use_logit_softcap,
           ggml_type type_K = GGML_TYPE_F16, ggml_type type_V = GGML_TYPE_F16, bool use_rel_bias = false>
-static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+#define DECL_FATTN_NEW_MMA_CASE(DKQ, DV, ncols1, ncols2, use_sparse, is_mla, use_logit_softcap, type_K, type_V, use_rel_bias) \
+    template void launch_fattn_mma_f16_case<DKQ, DV, ncols1, ncols2, use_sparse, is_mla, use_logit_softcap, type_K, type_V, use_rel_bias>(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+
+// The template-instance TUs define FATTN_NEW_MMA_INSTANTIATE_LEAF (and
+// FATTN_NEW_MMA_INSTANCE_ONLY, which skips the dispatch below) and include
+// this file to instantiate their subset of leaf cases; this TU only
+// declares the leaf, so no kernel is instantiated here.
+#ifdef FATTN_NEW_MMA_INSTANTIATE_LEAF
+template <int DKQ, int DV, int ncols1, int ncols2, bool use_sparse, bool is_mla, bool use_logit_softcap,
+          ggml_type type_K, ggml_type type_V, bool use_rel_bias>
+void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int id = ggml_cuda_get_device();
     const int cc = ggml_cuda_info().devices[id].cc;
 
@@ -2345,7 +2357,9 @@ static void launch_fattn_mma_f16_case(ggml_backend_cuda_context & ctx, ggml_tens
     launch_fattn_new_mma<DV, ncols1, ncols2, is_mla, use_sparse>
         (ctx, dst, fattn_kernel, nwarps, nbytes_shared_total, max_blocks_per_sm, FATTN_KQ_STRIDE, need_f16_K, need_f16_V, true);
 }
+#endif // FATTN_NEW_MMA_INSTANTIATE_LEAF
 
+#ifndef FATTN_NEW_MMA_INSTANCE_ONLY
 static bool fattn_mma_can_copy_rows(const ggml_tensor * kv) {
     const size_t row_bytes = ggml_row_size(kv->type, kv->ne[0]);
     if (row_bytes % 16 == 8) {
@@ -2788,3 +2802,4 @@ void ggml_cuda_flash_attn_ext_mma_new_rel_bias(ggml_backend_cuda_context & ctx, 
         launch_fattn_mma_f16_case<128, 128, 1, 8, false, false, false, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, true>(ctx, dst);
     }
 }
+#endif // FATTN_NEW_MMA_INSTANCE_ONLY
