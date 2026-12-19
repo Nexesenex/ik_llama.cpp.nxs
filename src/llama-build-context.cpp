@@ -1190,23 +1190,32 @@ void llm_build_context::llm_build_kv_store(
     const int64_t kv_size_l = ring ? kv.size_swa : kv.size;
     const int32_t kv_head_l = kv_head;   // only used when !multi, i.e. never on the ring path
 
+    // cache_copies indexing: split layers record at 2*n_splits*il + 2*id;
+    // whole (generic) layers must use the same expanded block (slot 0) in
+    // tensor-parallel modes so slots cannot collide in mixed placements
+    // (e.g. leading dense GPU layers + whole-CPU body under partial -ngl)
+    const int64_t cc_stride = (lctx.model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || lctx.model.split_mode == LLAMA_SPLIT_MODE_ATTN) && lctx.model.splits.size() > 1
+        ? (int64_t) lctx.model.splits.size() : 1;
+    const size_t cc0 = (size_t) (2*cc_stride*il + 0);
+    const size_t cc1 = (size_t) (2*cc_stride*il + 1);
+
     GGML_ASSERT(kv.size - kv.n_reserved == n_ctx);
 
     if (k_cur) {
-        GGML_ASSERT(2*il+1 < (int)lctx.cache_copies.size());
+        GGML_ASSERT(cc1 < lctx.cache_copies.size());
         auto k_row_size = ggml_row_size(kv.k_l[il]->type, n_embd_head_k);
         if (multi) {
             llm_build_ring_store(lctx, ctx, graph, k_cur, kv.k_l[il], parts, n_tokens,
-                    2*il+0, (size_t) (k_row_size*n_head_kv));
+                    cc0, (size_t) (k_row_size*n_head_kv));
         } else {
             ggml_tensor * k_cache_view = ggml_view_2d(ctx, kv.k_l[il], n_embd_head_k, n_tokens*n_head_kv,
                     k_row_size, k_row_size*n_head_kv*kv_head_l);
 
-            lctx.cache_copies[2*il+0].cpy  = ggml_cpy(ctx, k_cur, k_cache_view);
-            lctx.cache_copies[2*il+0].step = k_row_size*n_head_kv;
+            lctx.cache_copies[cc0].cpy  = ggml_cpy(ctx, k_cur, k_cache_view);
+            lctx.cache_copies[cc0].step = k_row_size*n_head_kv;
 
             // note: storing RoPE-ed version of K in the KV cache
-            ggml_build_forward_expand(graph, lctx.cache_copies[2*il+0].cpy);
+            ggml_build_forward_expand(graph, lctx.cache_copies[cc0].cpy);
         }
     }
 
@@ -1214,28 +1223,28 @@ void llm_build_context::llm_build_kv_store(
         if (!kv.v_trans) {
             if (multi) {
                 llm_build_ring_store(lctx, ctx, graph, v_cur, kv.v_l[il], parts, n_tokens,
-                        2*il+1, (size_t) ggml_row_size(kv.v_l[il]->type, n_embd_v_gqa));
+                        cc1, (size_t) ggml_row_size(kv.v_l[il]->type, n_embd_v_gqa));
                 return;
             }
             ggml_tensor * v_cache_view = ggml_view_1d(ctx, kv.v_l[il], n_tokens*n_embd_v_gqa,
                     (kv_head_l)*ggml_row_size(kv.v_l[il]->type, n_embd_v_gqa));
-            lctx.cache_copies[2*il+1].step = ggml_row_size(kv.v_l[il]->type, n_embd_v_gqa);
+            lctx.cache_copies[cc1].step = ggml_row_size(kv.v_l[il]->type, n_embd_v_gqa);
             cb(v_cache_view, "v_cache_view", il);
 
-            lctx.cache_copies[2*il+1].cpy  = ggml_cpy(ctx, v_cur, v_cache_view);
-            ggml_build_forward_expand(graph, lctx.cache_copies[2*il+1].cpy);
+            lctx.cache_copies[cc1].cpy  = ggml_cpy(ctx, v_cur, v_cache_view);
+            ggml_build_forward_expand(graph, lctx.cache_copies[cc1].cpy);
         } else {
             // note: the V cache is transposed for legacy non-FA layouts
             if (multi) {
                 const size_t esz = ggml_element_size(kv.v_l[il]);
                 llm_build_ring_store(lctx, ctx, graph, v_cur, kv.v_l[il], parts, n_tokens,
-                        2*il+1, esz, n_embd_v_gqa, kv_size_l*esz);
+                        cc1, esz, n_embd_v_gqa, kv_size_l*esz);
                 return;
             }
             ggml_tensor * v_cache_view = ggml_view_2d(ctx, kv.v_l[il], n_tokens, n_embd_v_gqa,
                     (n_cache_rows)*ggml_element_size(kv.v_l[il]),
                     (kv_head)*ggml_element_size(kv.v_l[il]));
-            lctx.cache_copies[2*il+1].step = ggml_element_size(kv.v_l[il]);
+            lctx.cache_copies[cc1].step = ggml_element_size(kv.v_l[il]);
 
             if (ggml_is_contiguous(v_cur)) {
                 // V may arrive as {head_dim, n_head_kv, n_tokens} (e.g. Gemma-4)
@@ -1244,8 +1253,8 @@ void llm_build_context::llm_build_kv_store(
             v_cur = ggml_transpose(ctx, v_cur);
             cb(v_cache_view, "v_cache_view", il);
 
-            lctx.cache_copies[2*il+1].cpy  = ggml_cpy(ctx, v_cur, v_cache_view);
-            ggml_build_forward_expand(graph, lctx.cache_copies[2*il+1].cpy);
+            lctx.cache_copies[cc1].cpy  = ggml_cpy(ctx, v_cur, v_cache_view);
+            ggml_build_forward_expand(graph, lctx.cache_copies[cc1].cpy);
         }
     }
 }
@@ -1657,9 +1666,12 @@ ggml_tensor * llm_build_context::do_split_norm(ggml_context * ctx, ggml_tensor *
 
 static ggml_tensor * llm_do_split_post_norm(ggml_context * ctx, ggml_tensor * cur, post_norm_data * pnd, int id, int n_device, const char * tag, int il_cb, const llm_build_cb & cb) {
     auto pn_extra = (ggml_split_tensor_t *)pnd->norm->extra;
-    GGML_ASSERT(pn_extra && pn_extra->splits[id]);
+    // a whole-CPU (non-split) norm from a preceding host layer has no extra:
+    // apply the whole tensor (norm weights are replicated across splits)
+    ggml_tensor * norm_w = pn_extra ? pn_extra->splits[id] : pnd->norm;
+    GGML_ASSERT(norm_w);
     GGML_ASSERT((int)pnd->next_input.size() == n_device);
-    cur = ggml_fused_rms_norm(ctx, cur, pn_extra->splits[id], pnd->f_rms_eps);
+    cur = ggml_fused_rms_norm(ctx, cur, norm_w, pnd->f_rms_eps);
     cb(cur, tag, il_cb);
     auto add = pnd->next_input[id];
     if (!add) {
@@ -4993,6 +5005,27 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
     }
 
     auto cur = input;
+    if (pnd) {
+        // deferred previous-layer ffn_post_norm + residual stream, single-stream
+        // form for whole-tensor (host) layers in tensor-parallel mode: the norm
+        // is a whole tensor and the preceding single-device FFN broadcast the
+        // updated stream into every next_input entry (see llm_build_ffn)
+        ggml_tensor * norm_w = pnd->norm->extra
+            ? ((ggml_split_tensor_t *)pnd->norm->extra)->splits[lctx.model.main_gpu]
+            : pnd->norm;
+        GGML_ASSERT(norm_w);
+        cur = ggml_fused_rms_norm(ctx0, cur, norm_w, pnd->f_rms_eps);
+        cb(cur, "ffn_post_norm", il);
+        GGML_ASSERT(!pnd->next_input.empty() && pnd->next_input[0]);
+        cur = ggml_add(ctx0, cur, pnd->next_input[0]);
+        cb(cur, "inp_added", il);
+        // refresh the broadcast stream for the FFN that follows (mirrors
+        // llm_do_split_post_norm updating next_input[id] after the add)
+        ggml_tensor * stream = inp_out_ids ? ggml_get_rows(ctx0, cur, inp_out_ids) : cur;
+        for (auto & ni : pnd->next_input) {
+            ni = stream;
+        }
+    }
     if (the_attn_norm) {
         cur = llm_build_norm(ctx0, cur, hparams, the_attn_norm, NULL, is_norm ? LLM_NORM : LLM_NORM_RMS, cb, il);
         cb(cur, "attn_norm", il);

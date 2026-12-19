@@ -675,8 +675,10 @@ static ggml_tensor * dsv4_raw_cpy_k(
         }
     }
 
-    lctx->cache_copies[2*il + 0].cpy = write;
-    lctx->cache_copies[2*il + 0].step = ggml_row_size(cache->type, n_embd_head);
+    // expanded cache_copies block in TP modes (see llm_build_kv_store)
+    const size_t cc0 = 2*((lctx->model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || lctx->model.split_mode == LLAMA_SPLIT_MODE_ATTN) && lctx->model.splits.size() > 1 ? lctx->model.splits.size() : 1)*il + 0;
+    lctx->cache_copies[cc0].cpy = write;
+    lctx->cache_copies[cc0].step = ggml_row_size(cache->type, n_embd_head);
     ggml_build_forward_expand(gf, write);
 
     return write;

@@ -1007,14 +1007,20 @@ bool llama_context::update_cache_copies() {
                 c.cpy->data = c.cpy->src[1]->data;
             }
         } else {
+            // whole-layer slots use the expanded block (slot 0) in TP modes,
+            // matching llm_build_kv_store (see llama-build-context.cpp)
+            const size_t cc_stride = (model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1
+                ? model.splits.size() : 1;
+            const size_t cc0 = 2*cc_stride*il + 0;
+            const size_t cc1 = 2*cc_stride*il + 1;
             const bool ring_layer = kv_self.swa_ring && model.hparams.swa_layers[il];
             if (ring_layer) {
-                if (!patch_ring_copies(2*il+0, kv_self.k_l[il])) return false;
+                if (!patch_ring_copies(cc0, kv_self.k_l[il])) return false;
                 if (!kv_self.v_l.empty() && kv_self.v_l[il] &&
-                    !patch_ring_copies(2*il+1, kv_self.v_l[il])) return false;
+                    !patch_ring_copies(cc1, kv_self.v_l[il])) return false;
                 continue;
             }
-            auto& c = cache_copies[2*il+0];
+            auto& c = cache_copies[cc0];
             if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.k_l[il]) {
                 printf("%s: K has no copy or is not a copy in layer %d\n", __func__, il);
                 return false;
@@ -1023,7 +1029,7 @@ bool llama_context::update_cache_copies() {
             c.cpy->src[1]->data = (char *)kv_self.k_l[il]->data + c.cpy->view_offs;
             c.cpy->data = c.cpy->src[1]->data;
             if (!kv_self.v_l.empty() && kv_self.v_l[il]) {
-                auto& c = cache_copies[2*il+1];
+                auto& c = cache_copies[cc1];
                 if (!c.cpy || c.cpy->op != GGML_OP_CPY || c.cpy->view_src != kv_self.v_l[il]) {
                     printf("%s: V has no copy or is not a copy in layer %d\n", __func__, il);
                     return false;
@@ -5765,14 +5771,15 @@ static bool llm_load_tensors(
     if (split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || split_mode == LLAMA_SPLIT_MODE_ATTN) {
         const bool unsupported_gemma_split = model.arch == LLM_ARCH_GEMMA4 && hparams.n_embd_per_layer > 0;
         // RICURSIVE and MUSE_GLIMMER defer each layer's post-norm + residual into the next
-        // layer's shard loop (post_norm_data). Host layers never run that loop, and without
-        // flash attention the split weights are not consumed either, so the deferral chain
-        // breaks unless every layer is on a device and FA is on. --fit offloads every layer
-        // (it just lowers n_gpu_layers to 999 below), so it is exempt unless it was disabled.
-        const bool fit_offloads_all = fit && ml.tensor_buft_overrides == nullptr && ml.ncmoe == 0;
+        // layer's shard loop (post_norm_data). Whole-CPU layers cannot run that loop, but
+        // the generic attention/FFN paths handle them single-stream (whole-norm fallback
+        // in llm_do_split_post_norm, pnd handling in build_std_attention's generic path,
+        // single-device FFN loop in llm_build_ffn), so partial -ngl works for them.
+        // Without flash attention the split attention weights are not consumed by the
+        // split attention path, so FA remains required for these archs in this mode.
         const bool unsupported_pnd_split =
             (model.arch == LLM_ARCH_RICURSIVE || model.arch == LLM_ARCH_MUSE_GLIMMER) &&
-            (!flash_attn || (!fit_offloads_all && n_gpu_layers < (int) hparams.n_layer));
+            !flash_attn;
 
         if (unsupported_gemma_split) {
             LLAMA_LOG_WARN("\n=========================================================\n");
@@ -5784,7 +5791,7 @@ static bool llm_load_tensors(
             split_mode = LLAMA_SPLIT_MODE_LAYER;
         } else if (unsupported_pnd_split) {
             LLAMA_LOG_WARN("\n=========================================================\n");
-            LLAMA_LOG_WARN("Split mode 'tensor_parallel' requires all layers on the GPU and flash attention for %s\n",
+            LLAMA_LOG_WARN("Split mode 'tensor_parallel' requires flash attention for %s\n",
                     model.arch == LLM_ARCH_RICURSIVE ? "Ripple" : "Muse-Glimmer");
             LLAMA_LOG_WARN("  => changing split mode to 'layer'\n");
             LLAMA_LOG_WARN("===========================================================\n\n");
@@ -5894,6 +5901,32 @@ static bool llm_load_tensors(
     int i_gpu_start = std::max((int) hparams.n_layer - n_gpu_layers, (int) 0);
     bool use_mmap_buffer = true;
 
+    // TENPAR/ATTN partial offload: layers below i_gpu_start are whole-CPU,
+    // except the leading dense layers of MoE models (the dense layers before
+    // the first expert layer in models that start with a few dense layers),
+    // which stay GPU-split. They sit right after the CPU embedding input and
+    // keeping them on GPU leaves one contiguous whole-CPU block in the middle.
+    int n_leading_dense_gpu = 0;
+    if ((split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || split_mode == LLAMA_SPLIT_MODE_ATTN) &&
+        n_gpu_layers > 0 && n_gpu_layers < n_layer) {
+        const auto tn_lead = LLM_TN(model.arch);
+        auto layer_has_experts = [&] (int il) {
+            return ml.get_tensor_meta(tn_lead(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il).c_str()) != nullptr ||
+                   ml.get_tensor_meta(tn_lead(LLM_TENSOR_FFN_UP_EXPS,   "weight", il).c_str()) != nullptr ||
+                   ml.get_tensor_meta(tn_lead(LLM_TENSOR_FFN_GATE_EXPS, "weight", il).c_str()) != nullptr;
+        };
+        bool any_experts = false;
+        for (int il = 0; il < n_layer && !any_experts; ++il) {
+            any_experts = layer_has_experts(il);
+        }
+        if (any_experts) {
+            while (n_leading_dense_gpu < i_gpu_start && !layer_has_experts(n_leading_dense_gpu)) {
+                ++n_leading_dense_gpu;
+            }
+        }
+    }
+    auto tp_gpu_layer = [&] (int i) { return i >= i_gpu_start || i < n_leading_dense_gpu; };
+
     // there is very little benefit to offloading the input layer, so always keep it on the CPU
     model.buft_input = llama_default_buffer_type_cpu(true);
 
@@ -6002,8 +6035,21 @@ static bool llm_load_tensors(
         int n_last_gpu = n_layer;
         if (n_gpu_layers > n_layer) ++n_last_gpu;
         size_t required_gpu_mem = 0;
-        for (int i = i_gpu_start; i < n_last_gpu; ++i) {
-            required_gpu_mem += layer_sizes[i];
+        if (split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || split_mode == LLAMA_SPLIT_MODE_ATTN) {
+            // sum over the actual GPU-split layer set (partial -ngl whole-CPU
+            // layers and, for MoE, the leading dense GPU layers included)
+            for (int i = 0; i < n_layer; ++i) {
+                if (tp_gpu_layer(i)) {
+                    required_gpu_mem += layer_sizes[i];
+                }
+            }
+            if (n_gpu_layers > n_layer) {
+                required_gpu_mem += layer_sizes[n_layer];
+            }
+        } else {
+            for (int i = i_gpu_start; i < n_last_gpu; ++i) {
+                required_gpu_mem += layer_sizes[i];
+            }
         }
         // NXS streaming discipline: with explicit -ts the auto-adjust above is skipped,
         // so an impossible split used to burn the full load (host commit + 60s) and die
@@ -6297,8 +6343,10 @@ static bool llm_load_tensors(
             // LLAMA_SPLIT_MODE_NONE or LLAMA_SPLIT_MODE_LAYER in backends where it is not supported
             split_buft = llama_default_buffer_type_offload(model, model.devices[main_gpu]);
         }
-        // assign the repeating layers
-        for (int i = i_gpu_start; i < n_layer; ++i) {
+        // assign the repeating layers (whole-CPU layers below i_gpu_start keep
+        // the CPU buft assigned above, except leading dense MoE layers)
+        for (int i = 0; i < n_layer; ++i) {
+            if (!tp_gpu_layer(i)) continue;
             auto buft_layer = llama_default_buffer_type_offload(model, model.devices[model.default_layer_device[i]]);
             if (split_mode == LLAMA_SPLIT_MODE_ATTN) {
                 int layer_gpu = std::upper_bound(model.splits.begin(), model.splits.begin() + device_count,

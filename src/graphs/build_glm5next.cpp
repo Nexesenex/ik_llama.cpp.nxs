@@ -335,9 +335,11 @@ static ggml_tensor * build_glm5next_mla_attention(
     const auto row_size = ggml_row_size(kv_self.k_l[il]->type, kv_lora_rank);
     auto k_cache_view = ggml_view_2d(ctx0, kv_self.k_l[il], kv_lora_rank, llm.n_tokens,
             row_size, row_size * llm.kv_head);
-    lctx.cache_copies[2 * il + 0].cpy  = ggml_cpy(ctx0, kv_cmpr, k_cache_view);
-    lctx.cache_copies[2 * il + 0].step = row_size;
-    ggml_build_forward_expand(gf, lctx.cache_copies[2 * il + 0].cpy);
+    // expanded cache_copies block in TP modes (see llm_build_kv_store)
+    const size_t cc0 = 2 * ((model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1 ? model.splits.size() : 1) * il + 0;
+    lctx.cache_copies[cc0].cpy  = ggml_cpy(ctx0, kv_cmpr, k_cache_view);
+    lctx.cache_copies[cc0].step = row_size;
+    ggml_build_forward_expand(gf, lctx.cache_copies[cc0].cpy);
 
     // read K cache
     auto K_cache = ggml_view_2d(ctx0, kv_self.k_l[il], kv_lora_rank, llm.n_kv, row_size, 0);

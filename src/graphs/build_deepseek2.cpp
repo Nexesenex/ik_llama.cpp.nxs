@@ -968,9 +968,11 @@ ggml_tensor * llm_build_context::build_deepseek2_layer_attention(
             auto row_size = ggml_row_size(kv_self.k_l[il]->type, kv_lora_rank + n_embd_head_qk_rope);
             ggml_tensor * kv_cache_view = ggml_view_2d(ctx0, kv_self.k_l[il], kv_self.k_l[il]->ne[0], n_tokens,
                     row_size, row_size*kv_head);
-            lctx.cache_copies[2*il+0].cpy = ggml_cpy(ctx0, kvr, kv_cache_view);
-            lctx.cache_copies[2*il+0].step = row_size;
-            ggml_build_forward_expand(gf, lctx.cache_copies[2*il+0].cpy);
+            // expanded cache_copies block in TP modes (see llm_build_kv_store)
+            const size_t cc0 = 2*((model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || model.split_mode == LLAMA_SPLIT_MODE_ATTN) && model.splits.size() > 1 ? model.splits.size() : 1)*il + 0;
+            lctx.cache_copies[cc0].cpy = ggml_cpy(ctx0, kvr, kv_cache_view);
+            lctx.cache_copies[cc0].step = row_size;
+            ggml_build_forward_expand(gf, lctx.cache_copies[cc0].cpy);
             ggml_tensor * kv_cache = ggml_view_2d(ctx0, kv_self.k_l[il],
                     kv_lora_rank + n_embd_head_qk_rope, n_kv,
                     ggml_row_size(kv_self.k_l[il]->type, kv_lora_rank + n_embd_head_qk_rope), 0);
