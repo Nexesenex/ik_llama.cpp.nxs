@@ -17194,6 +17194,10 @@ static void ggml_compute_forward_argmax(
 
 // ggml_compute_forward_repeat
 
+static void ggml_compute_forward_repeat_any(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst);
+
 static void ggml_compute_forward_repeat_f32(
         const struct ggml_compute_params * params,
         struct ggml_tensor * dst) {
@@ -17288,6 +17292,11 @@ static void ggml_compute_forward_repeat_f32(
         return;
     }
 
+    if (ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(dst)) {
+        ggml_compute_forward_repeat_any(params, dst);
+        return;
+    }
+
     if (params->ith != 0) {
         return;
     }
@@ -17331,6 +17340,11 @@ static void ggml_compute_forward_repeat_f16(
         struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
+
+    if (ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(dst)) {
+        ggml_compute_forward_repeat_any(params, dst);
+        return;
+    }
 
     if (params->ith != 0) {
         return;
