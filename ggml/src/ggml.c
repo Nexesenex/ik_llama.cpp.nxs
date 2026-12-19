@@ -19143,10 +19143,6 @@ static void ggml_compute_forward_leaky_relu_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     assert(ggml_is_contiguous_1(src0));
     assert(ggml_is_contiguous_1(dst));
     assert(ggml_are_same_shape(src0, dst));
@@ -19154,13 +19150,19 @@ static void ggml_compute_forward_leaky_relu_f32(
     const int n  = ggml_nrows(src0);
     const int nc = src0->ne[0];
 
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
     float negative_slope;
     memcpy(&negative_slope, dst->op_params, sizeof(float));
 
     assert(dst->nb[0]  == sizeof(float));
     assert(src0->nb[0] == sizeof(float));
 
-    for (int i = 0; i < n; i++) {
+    for (int i = first; i < last; i++) {
         ggml_vec_leaky_relu_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])), negative_slope);
@@ -32405,6 +32407,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LOG:
         case GGML_OP_MAP_UNARY:
         case GGML_OP_MAP_BINARY:
+        case GGML_OP_LEAKY_RELU:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
             {
@@ -32414,7 +32417,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MEAN:
         case GGML_OP_ARGMAX:
         case GGML_OP_REPEAT_BACK:
-        case GGML_OP_LEAKY_RELU:
             {
                 n_tasks = 1;
             } break;
