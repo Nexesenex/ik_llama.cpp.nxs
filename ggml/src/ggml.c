@@ -12896,6 +12896,12 @@ static struct ggml_tensor * ggml_unary_impl(
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
+    if (op == GGML_UNARY_OP_SWIGLU || op == GGML_UNARY_OP_SWIGLU_OAI) {
+        // SWIGLU/SWIGLU_OAI (single-source form) halve ne[0]; the ggml_swiglu* wrappers
+        // construct their results manually and do not go through here
+        result->ne[0] /= 2;
+    }
+
     ggml_set_op_params_i32(result, 0, (int32_t) op);
 
     result->op   = GGML_OP_UNARY;
