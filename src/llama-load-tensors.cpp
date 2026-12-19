@@ -327,7 +327,16 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
     if (ml.ncmoe > 0) {
         auto buft = llama_default_buffer_type_cpu(true);
         int last_layer = n_layer - model.hparams.nextn_predict_layers;
-        if (model.split_mode == LLAMA_SPLIT_MODE_ATTN || model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || ml.ncmoe >= n_layer || model.devices.size() < 2) {
+        // the dense fallback below applies only to models with no expert tensors at all,
+        // so that -ncmoe keeps its MoE-only meaning on MoE and hybrid models
+        bool any_exps = false;
+        {
+            const auto tn_any = LLM_TN(model.arch);
+            for (int i = 0; i < n_layer && !any_exps; ++i) {
+                any_exps = ml.get_tensor_meta(tn_any(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i).c_str()) != nullptr;
+            }
+        }
+        if (model.split_mode == LLAMA_SPLIT_MODE_ATTN || model.split_mode == LLAMA_SPLIT_MODE_TENSOR_PARALLEL || model.split_mode == LLAMA_SPLIT_MODE_NONE || ml.ncmoe >= n_layer || model.devices.size() < 2) {
             const auto tn = LLM_TN(model.arch);
             // select the highest-numbered MoE layers first (see -n-cpu-moe help)
             int ndone = 0;
@@ -338,6 +347,16 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
                     std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps\\.(weight|scale|bias)";
                     this->overrides.emplace_back(std::make_pair(std::regex(pattern), buft));
                     return true;
+                }
+                if (!any_exps) {
+                    // dense model: keep the FFN weights of this layer in CPU memory instead;
+                    // attention (and everything else) stays where the split mode put it
+                    auto f_name = tn(LLM_TENSOR_FFN_DOWN, "weight", i);
+                    if (ml.get_tensor_meta(f_name.c_str())) {
+                        std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate_up|gate)\\.(weight|scale|bias)";
+                        this->overrides.emplace_back(std::make_pair(std::regex(pattern), buft));
+                        return true;
+                    }
                 }
                 return false;
             };
@@ -358,6 +377,9 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
             }
             for (int i = last_layer; i < n_layer && ndone < ml.ncmoe; ++i) {
                 if (make_override(i)) ++ndone;
+            }
+            if (ndone == 0) {
+                LLAMA_LOG_WARN("ncmoe = %d but no MoE or dense FFN layers matched, ignoring\n", ml.ncmoe);
             }
         }
         else if (model.split_mode == LLAMA_SPLIT_MODE_LAYER) {
@@ -420,7 +442,16 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
             auto make_override = [&] (int i) {
                 int id = model.default_layer_device[i];
                 if (n_override[id] > 0) {
-                    std::string pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps\\.(weight|scale|bias)";
+                    const auto tn = LLM_TN(model.arch);
+                    std::string pattern;
+                    if (ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i).c_str())) {
+                        pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate|gate_up)_exps\\.(weight|scale|bias)";
+                    } else if (!any_exps && ml.get_tensor_meta(tn(LLM_TENSOR_FFN_DOWN, "weight", i).c_str())) {
+                        // dense model: keep the FFN weights of this layer in CPU memory instead
+                        pattern = "blk\\." + std::to_string(i) + "\\.ffn_(up|down|gate_up|gate)\\.(weight|scale|bias)";
+                    } else {
+                        return false;
+                    }
                     LLAMA_LOG_INFO("Adding override %s=%s\n", pattern.c_str(), ggml_backend_buft_name(buft));
                     this->overrides.emplace_back(std::make_pair(std::regex(pattern), buft));
                     --n_override[id];
@@ -447,6 +478,9 @@ create_tensors_helper::create_tensors_helper(llama_model_loader & _ml, llama_mod
             }
             for (int i = last_layer; i < n_layer && ndone < ml.ncmoe; ++i) {
                 if (make_override(i)) ++ndone;
+            }
+            if (ndone == 0) {
+                LLAMA_LOG_WARN("ncmoe = %d but no MoE or dense FFN layers matched, ignoring\n", ml.ncmoe);
             }
         }
     }

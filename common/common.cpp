@@ -5602,8 +5602,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
     options.push_back({ "*",           "-rtr,   --run-time-repack [r16]", "repack tensors if interleaved variant is available (optional r16: IQ4_XS->IQ4_XS_R16 instead of R8)"});
     options.push_back({ "*",           "-rtr16p, --run-time-repack-16-path", "repack tensors + Q8_K_R16 fast path on VNNI256 (preferred over -rtr)"});
     options.push_back({ "*",           "-rtrd,  --run-time-repack-direct", "repack tensors + direct repacked GEMM (no R4/R8->Q8 convert, restores cdd2c9f+02f6f91 behaviour)"});
-    options.push_back({ "*",           "-cmoe,  --cpu-moe",              "keep all MoE weights in CPU memory"});
-    options.push_back({ "*",           "-ncmoe, --n-cpu-moe N",          "keep MoE weights of the highest-numbered N MoE layers in CPU memory"});
+    options.push_back({ "*",           "-cmoe,  --cpu-moe",              "keep all MoE weights in CPU memory (dense models: all FFN weights)"});
+    options.push_back({ "*",           "-ncmoe, --n-cpu-moe N",          "keep MoE weights of the highest-numbered N MoE layers in CPU memory (dense models: FFN weights of the highest-numbered N layers)"});
     options.push_back({ "*",           "       --moe-cache-mib N",       "Total GPU cache budget in MiB for CPU-resident MoE experts, split across GPUs by -ts (default: 0, disabled)"});
     options.push_back({ "*",           "       --moe-cache-layers N",    "Total number of CPU-resident MoE layers to cache on GPUs, split across GPUs (default: 0, disabled)"});
     options.push_back({ "*",           "       --moe-cache-policy NAME", "MoE cache replacement policy: lru (default) or classlru (async always uses lru)"});
