@@ -255,14 +255,14 @@ target_include_directories(test-iq4-ks-kt-decode PRIVATE ${PROJECT_SOURCE_DIR}/g
 llama_build_and_test(test-quant-scale.cpp)
 target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
 
+# compares every backend against the CPU backend (needs a GPU build to test anything)
+# also added a lot of pure CPU tests since this commmit
+llama_target_and_test(test-backend-ops.cpp)
+
 # llama_target_and_test(test-opt.cpp) # SLOW
 
 llama_target_and_test(test-model-load-cancel.cpp  LABEL "model")
 llama_target_and_test(test-autorelease.cpp        LABEL "model")
-
-# compares every backend against the CPU backend (needs a GPU build to test anything)
-llama_target_and_test(test-backend-ops.cpp)
-
 
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
