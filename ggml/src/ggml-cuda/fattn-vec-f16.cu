@@ -3,13 +3,13 @@
 
 #define FATTN_VEC_F16_CASE(D, type_K, type_V)                               \
     if (Q->ne[0] == (D) && K->type == (type_K) && V->type == (type_V)) {    \
-        ggml_cuda_flash_attn_ext_vec_f16_case<D, D, type_K, type_V>(ctx, dst); \
+        ggml_cuda_flash_attn_ext_vec_f16_case<D, D, type_K>(ctx, dst); \
         return;                                                             \
     }                                                                       \
 
 #define FATTN_VEC_F16_CASE_DKDV(Dk, Dv, type_K, type_V)                               \
     if (Q->ne[0] == (Dk) && V->ne[0] == Dv && K->type == (type_K) && V->type == (type_V)) {    \
-        ggml_cuda_flash_attn_ext_vec_f16_case<Dk, Dv, type_K, type_V>(ctx, dst); \
+        ggml_cuda_flash_attn_ext_vec_f16_case<Dk, Dv, type_K>(ctx, dst); \
         return;                                                             \
     }                                                                       \
 
