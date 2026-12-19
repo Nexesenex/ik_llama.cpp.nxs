@@ -16291,19 +16291,21 @@ static void ggml_compute_forward_sqrt_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     assert(ggml_are_same_shape(src0, dst));
 
     const int n  = ggml_nrows(src0);
     const int nc = src0->ne[0];
 
+    int ith = params->ith;
+    int nth = params->nth;
+    int npt = (n + nth - 1)/nth;
+    int first = ith*npt;
+    int last  = MIN(first + npt, n);
+
     assert( dst->nb[0] == sizeof(float));
     assert(src0->nb[0] == sizeof(float));
 
-    for (int i = 0; i < n; i++) {
+    for (int i = first; i < last; i++) {
         ggml_vec_sqrt_f32(nc,
                 (float *) ((char *) dst->data  + i*( dst->nb[1])),
                 (float *) ((char *) src0->data + i*(src0->nb[1])));
@@ -31988,11 +31990,14 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_HADAMARD:
         case GGML_OP_REPEAT:
         case GGML_OP_SUB:
-        case GGML_OP_SQRT:
             {
                 n_tasks = n_threads;
             } break;
         case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+            {
+                n_tasks = MIN(ggml_nrows(node), n_threads);
+            } break;
         case GGML_OP_LOG:
         case GGML_OP_SUM:
         case GGML_OP_MEAN:
@@ -32095,6 +32100,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 n_tasks = MIN(n_threads, (ggml_nrows(node) + 127)/128);
             } break;
         case GGML_OP_SET_ROWS:
+            {
+                // kernel splits source rows (src[0]->ne[1]); assumes distinct indices
+                n_tasks = (int) MIN((int64_t) n_threads, node->src[0]->ne[1]);
+            } break;
         case GGML_OP_SET:
         case GGML_OP_RESHAPE:
         case GGML_OP_VIEW:
@@ -32118,7 +32127,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             } break;
         case GGML_OP_CLAMP:
             {
-                n_tasks = 1; //TODO
+                n_tasks = MIN(ggml_nrows(node), n_threads);
             } break;
         case GGML_OP_SOFTCAP:
         case GGML_OP_SOFT_MAX:
