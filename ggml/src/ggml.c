@@ -25088,9 +25088,8 @@ static void ggml_compute_forward_pool_2d(
 
     assert(src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16);
 
-    if (params->ith != 0) {
-        return;
-    }
+    const int ith = params->ith;
+    const int nth = params->nth;
 
     const int32_t * opts = (const int32_t *)dst->op_params;
     enum ggml_op_pool op = opts[0];
@@ -25113,9 +25112,23 @@ static void ggml_compute_forward_pool_2d(
     const int offset0 = -p0;
     const int offset1 = -p1;
 
-    while (cdata < data_end) {
-        for (int oy = 0; oy < py; ++oy) {
-            float * const drow = dplane + oy * px;
+    // number of planes, counted the same way the original while loop walked them
+    int64_t nplanes = 0;
+    for (const char * p = cdata; p < data_end; p += src->nb[2]) {
+        nplanes++;
+    }
+
+    const int64_t nr  = nplanes * py;
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t plane = ir / py;
+        const int oy = (int) (ir % py);
+        const char * cdata_plane = cdata + plane*src->nb[2];
+        {
+            float * const drow = dplane + plane*pa + oy * px;
             for (int ox = 0; ox < px; ++ox) {
                 float * const out =  drow + ox;
                 switch (op) {
@@ -25129,7 +25142,7 @@ static void ggml_compute_forward_pool_2d(
 
                 for (int ky = 0; ky < k1; ++ky) {
                     if (iy + ky < 0 || iy + ky >= src->ne[1]) continue;
-                    const void * srow = (const void *)(cdata + src->nb[1] * (iy + ky));
+                    const void * srow = (const void *)(cdata_plane + src->nb[1] * (iy + ky));
                     for (int kx = 0; kx < k0; ++kx) {
                         int j = ix + kx;
                         if (j < 0 || j >= src->ne[0]) continue;
@@ -25148,9 +25161,6 @@ static void ggml_compute_forward_pool_2d(
                 }
             }
         }
-
-        cdata  += src->nb[2];
-        dplane += pa;
     }
 }
 
@@ -32416,6 +32426,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_MAP_BINARY:
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_MEAN:
+        case GGML_OP_POOL_2D:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
             {
@@ -32572,10 +32583,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_POOL_1D:
             {
                 n_tasks = n_threads;
-            } break;
-        case GGML_OP_POOL_2D:
-            {
-                n_tasks = 1;
             } break;
         case GGML_OP_UPSCALE:
         case GGML_OP_PAD:
