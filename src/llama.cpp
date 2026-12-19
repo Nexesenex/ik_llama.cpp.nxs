@@ -11532,10 +11532,11 @@ struct llama_model * llama_model_load_from_file(
     } else if (n_gpu == 0) {
         params.n_gpu_layers = 0;
     }
-    if (params.n_gpu_layers == 0) {
-        params.tensor_buft_overrides = nullptr;
-        params.ncmoe = 0;
-    }
+    // NOTE: tensor buft overrides / ncmoe are intentionally kept even when
+    // n_gpu_layers == 0 (CPU-only load): a CPU buffer override then has no
+    // device-placement effect, but it does disable mmap for the matched
+    // tensors (see has_buft_overrides in llama-load-tensors.cpp), which is
+    // how -ncmoe/-ot keep weights resident in RAM instead of file-backed pages
 
     unsigned cur_percentage = 0;
     if (params.progress_callback == NULL) {
