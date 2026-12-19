@@ -22750,10 +22750,6 @@ static void ggml_compute_forward_diag_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     // TODO: handle transposed/permuted matrices
 
     GGML_TENSOR_UNARY_OP_LOCALS
@@ -22767,19 +22763,27 @@ static void ggml_compute_forward_diag_f32(
     GGML_ASSERT(nb00 == sizeof(float));
     GGML_ASSERT(nb0  == sizeof(float));
 
-    for (int i3 = 0; i3 < ne3; i3++) {
-        for (int i2 = 0; i2 < ne2; i2++) {
-            for (int i1 = 0; i1 < ne1; i1++) {
-                float * d = (float *)((char *)  dst->data + i3*nb3  + i2*nb2 + i1*nb1);
-                float * s = (float *)((char *) src0->data + i3*nb03 + i2*nb02);
-                for (int i0 = 0; i0 < i1; i0++) {
-                    d[i0] = 0;
-                }
-                d[i1] = s[i1];
-                for (int i0 = i1+1; i0 < ne0; i0++) {
-                    d[i0] = 0;
-                }
-            }
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t nr  = ne1*ne2*ne3;
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i1 = ir % ne1;
+        const int64_t i2 = (ir / ne1) % ne2;
+        const int64_t i3 = ir / (ne1*ne2);
+
+        float * d = (float *)((char *)  dst->data + i3*nb3  + i2*nb2 + i1*nb1);
+        float * s = (float *)((char *) src0->data + i3*nb03 + i2*nb02);
+        for (int i0 = 0; i0 < i1; i0++) {
+            d[i0] = 0;
+        }
+        d[i1] = s[i1];
+        for (int i0 = i1+1; i0 < ne0; i0++) {
+            d[i0] = 0;
         }
     }
 }
@@ -32427,6 +32431,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_MEAN:
         case GGML_OP_POOL_2D:
+        case GGML_OP_DIAG:
         case GGML_OP_SQR:
         case GGML_OP_SQRT:
             {
@@ -32545,7 +32550,6 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_GET_ROWS_BACK:
-        case GGML_OP_DIAG:
             {
                 n_tasks = 1;
             } break;
