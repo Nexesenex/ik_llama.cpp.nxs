@@ -729,7 +729,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
     ggml_cuda_set_device(device);
     for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
-        if (streams[device][j] != nullptr) CUDA_CHECK(cudaStreamSynchronize(streams[device][j]));
+        if (streams[device][j] != nullptr) {
+            // A pending kernel may have failed with OOM. Clear the sticky
+            // error and continue teardown instead of aborting in the
+            // destructor (mirrors ggml_backend_cuda_synchronize).
+            cudaError_t err = cudaStreamSynchronize(streams[device][j]);
+            if (err == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                GGML_CUDA_LOG_WARN("%s: CUDA out of memory during synchronize\n", __func__);
+            } else {
+                CUDA_CHECK(err);
+            }
+        }
     }
     decltype(moe_ffn_bindings) moe_ffn_bindings_to_release;
     decltype(moe_ffn_cpu_resources) moe_ffn_resources_to_release;
