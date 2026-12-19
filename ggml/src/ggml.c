@@ -17149,10 +17149,6 @@ static void ggml_compute_forward_argmax_f32(
 
     const struct ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     assert(src0->nb[0] == sizeof(float));
     assert(dst->nb[0] == sizeof(float));
 
@@ -17162,7 +17158,14 @@ static void ggml_compute_forward_argmax_f32(
     const size_t nb01 = src0->nb[1];
     const size_t nb0 = dst->nb[0];
 
-    for (int64_t i1 = 0; i1 < ne01; i1++) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t dr  = (ne01 + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, ne01);
+
+    for (int64_t i1 = ir0; i1 < ir1; i1++) {
         float * src = (float *) ((char *) src0->data + i1*nb01);
         int32_t * dst_ = (int32_t *) ((char *)  dst->data + i1*nb0);
         int v = 0;
@@ -32418,8 +32421,12 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
             {
                 n_tasks = MIN(ggml_nrows(node), n_threads);
             } break;
-        case GGML_OP_SUM:
         case GGML_OP_ARGMAX:
+            {
+                // split dimension is src[0]->ne[1] (dst is 1d, so ggml_nrows(dst) == 1)
+                n_tasks = (int) MIN((int64_t) n_threads, node->src[0]->ne[1]);
+            } break;
+        case GGML_OP_SUM:
         case GGML_OP_REPEAT_BACK:
             {
                 n_tasks = 1;
