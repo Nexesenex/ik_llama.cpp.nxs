@@ -408,6 +408,9 @@ ggml_tensor * delta_net::build_gdp(ggml_context * ctx0, ggml_cgraph * gf, ggml_t
     const int width = hp.ssm_d_inner / heads;
     const int count = batch.n_tokens;
     const int n_seqs = all_same_seq ? 1 : count;
+    if (!all_same_seq) {
+        GGML_ASSERT(has_unique_seq_ids && "nemochonk GDP mixed-sequence batches require unique sequence IDs per token");
+    }
     auto [qkv, z] = build_kda_qkvz(lctx, ctx0, layer.wqkv, layer.wq, layer.wk, layer.wv, layer.wqkv_gate, nullptr,
             input, il, cb, gf);
     auto [beta, decay] = build_beta_gate(lctx, ctx0, nullptr, layer.ssm_beta, layer.ssm_alpha,
