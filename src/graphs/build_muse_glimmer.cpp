@@ -93,16 +93,29 @@ ggml_cgraph * llm_build_context::build_muse_glimmer() {
     cur = inpL;
 
     if (tp_mode) {
-        GGML_ASSERT(inpL->op == GGML_OP_REDUCE);
         int idx = model.default_layer_device[n_active_layer];
-        cur = inpL->src[idx];
-        if (!cur) {
-            for (idx = 0; idx < int(model.devices.size()); ++idx) {
-                if (inpL->src[idx]) {
-                    cur = inpL->src[idx]; break;
+        if (inpL->op == GGML_OP_REDUCE) {
+            cur = inpL->src[idx];
+            if (!cur) {
+                for (idx = 0; idx < int(model.devices.size()); ++idx) {
+                    if (inpL->src[idx]) {
+                        cur = inpL->src[idx]; break;
+                    }
+                }
+                GGML_ASSERT(cur);
+            }
+        } else {
+            // single-device FFN (e.g. -ncmoe CPU override): not reduced. The
+            // post-norm weights are replicated across splits, so any split
+            // works for the norm below; the residual stream was broadcast
+            // into pnd.next_input by llm_build_ffn
+            cur = inpL;
+            auto * pn_extra_try = (ggml_split_tensor_t *)model.layers[n_active_layer-1].ffn_post_norm->extra;
+            if (pn_extra_try) {
+                for (int j = 0; j < int(model.devices.size()); ++j) {
+                    if (pn_extra_try->splits[j]) { idx = j; break; }
                 }
             }
-            GGML_ASSERT(cur);
         }
         auto pn_extra = (ggml_split_tensor_t *)model.layers[n_active_layer-1].ffn_post_norm->extra;
         GGML_ASSERT(pn_extra && pn_extra->splits[idx]);

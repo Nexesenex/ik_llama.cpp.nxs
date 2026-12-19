@@ -1760,32 +1760,82 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         return ggml_is_quantized(u->type) && u->type == g->type;
     };
 
+    const bool ffn_split_type_ok =
+        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && lctx.model.n_gpu_layers == 0) || (type_op == LLM_FFN_GELU && !act_scales));
+    // gateless FFNs (relu^2(up)) have no gate tensor; this used to dereference it
+    const bool has_split = up->extra && gate && gate->extra && down->extra;
+    // FFN weights resident on a single device (e.g. -ncmoe/-ot CPU override in
+    // tensor-parallel mode) have no split extra. pnd != nullptr marks the
+    // deferred-post-norm TP builders (ricursive, muse_glimmer), which need the
+    // per-device post-norm + residual handling below and a REDUCE result, so
+    // run the split loop once, on a single device, instead of the generic path
+    // (which ignores pnd entirely).
+    const bool single_dev = !has_split && pnd != nullptr && up && gate && down;
     if (!up_b && !up_s && !gate_b && !gate_s && !down_b && !down_s &&
-        // gateless FFNs (relu^2(up)) have no gate tensor; this used to dereference it
-        up->extra && gate && gate->extra && down->extra && type_gate == LLM_FFN_PAR &&
-        (type_op == LLM_FFN_SILU || type_op == LLM_FFN_RELU || type_op == LLM_FFN_SWIGLU_OAI || (type_op == LLM_FFN_SITU && lctx.model.n_gpu_layers == 0) || (type_op == LLM_FFN_GELU && !act_scales))) {
+        (has_split || single_dev) && type_gate == LLM_FFN_PAR && ffn_split_type_ok) {
         auto unary_op = type_op == LLM_FFN_SILU ? GGML_UNARY_OP_SILU :
                         type_op == LLM_FFN_RELU ? GGML_UNARY_OP_RELU :
                         type_op == LLM_FFN_GELU ? GGML_UNARY_OP_GELU :
                         type_op == LLM_FFN_SITU ? GGML_UNARY_OP_SITU_GLU : GGML_UNARY_OP_SWIGLU_OAI;
-        auto u = (ggml_split_tensor_t *)up->extra;
-        auto g = (ggml_split_tensor_t *)gate->extra;
-        auto d = (ggml_split_tensor_t *)down->extra;
-        GGML_ASSERT(u->n_device == g->n_device && u->n_device == d->n_device);
-        std::vector<ggml_tensor *> ffn(u->n_device, nullptr);
+        auto * u = has_split ? (ggml_split_tensor_t *)up->extra : nullptr;
+        auto * g = has_split ? (ggml_split_tensor_t *)gate->extra : nullptr;
+        auto * d = has_split ? (ggml_split_tensor_t *)down->extra : nullptr;
+        if (has_split) {
+            GGML_ASSERT(u->n_device == g->n_device && u->n_device == d->n_device);
+        }
+        const int n_device = has_split ? u->n_device : (int) pnd->next_input.size();
+        int single_id = lctx.model.main_gpu;
+        if (!has_split) {
+            if (il < (int) lctx.model.default_layer_device.size()) {
+                single_id = lctx.model.default_layer_device[il];
+            }
+            if (single_id < 0 || single_id >= n_device) {
+                single_id = lctx.model.main_gpu;
+            }
+            if (single_id < 0 || single_id >= n_device) {
+                single_id = 0;
+            }
+        }
+        std::vector<ggml_tensor *> ffn(std::max(n_device, 1), nullptr);
         int id_last = -1;
-        for (int id = 0; id < u->n_device; ++id) {
+        ggml_tensor * single_stream = nullptr;
+        for (int id = 0; id < n_device; ++id) {
             int il_cb = 1000*(id+1) + il;
-            auto split_u = u->splits[id];
-            auto split_g = g->splits[id];
-            auto split_d = d->splits[id];
-            GGML_ASSERT((!split_u && !split_g && !split_d) || (split_u && split_g && split_d));
-            if (!split_u) continue;
+            ggml_tensor * split_u = nullptr;
+            ggml_tensor * split_g = nullptr;
+            ggml_tensor * split_d = nullptr;
+            if (has_split) {
+                split_u = u->splits[id];
+                split_g = g->splits[id];
+                split_d = d->splits[id];
+                GGML_ASSERT((!split_u && !split_g && !split_d) || (split_u && split_g && split_d));
+                if (!split_u) continue;
+            } else {
+                if (id != single_id) continue;
+                split_u = up;
+                split_g = gate;
+                split_d = down;
+            }
             auto cur = get_input_tensor_sm_graph(ctx, input, id);
             if (pnd) {
-                cur = llm_do_split_post_norm(ctx, cur, pnd, id, u->n_device, "attn_post_norm", il_cb, cb);
+                cur = llm_do_split_post_norm(ctx, cur, pnd, id, n_device, "attn_post_norm", il_cb, cb);
+                if (!has_split) {
+                    // remember the updated residual stream (post-normed attn out
+                    // + residual) to broadcast into pnd->next_input below
+                    single_stream = cur;
+                }
             }
-            cur = do_split_norm(ctx, cur, ffn_norm, lctx.model.hparams, cb, id, il_cb, is_norm);
+            if (!has_split && ffn_norm && !ffn_norm->extra) {
+                // single-device FFN with a non-split norm tensor: apply it whole
+                // (do_split_norm would silently skip a norm without split extra)
+                cur = llm_build_norm(ctx, cur, lctx.model.hparams, ffn_norm, NULL, is_norm ? LLM_NORM : LLM_NORM_RMS, cb, il);
+                cb(cur, "inp_normed", il_cb);
+                if (cur->type != GGML_TYPE_F32) {
+                    cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
+                }
+            } else {
+                cur = do_split_norm(ctx, cur, ffn_norm, lctx.model.hparams, cb, id, il_cb, is_norm);
+            }
             if (input->op != GGML_OP_REDUCE) {
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
@@ -1838,7 +1888,17 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             ffn[id_last] = ggml_add(ctx, ffn[id_last], add_extra);
             cb(ffn[id_last], "ffn_with_inp", il);
         }
-        auto cur = ggml_reduce(ctx, ffn.data(), u->n_device, GGML_OP_ADD);
+        if (!has_split && pnd && single_stream) {
+            // single-device FFN: the result below is a plain tensor (a REDUCE
+            // source must live on backend j, which a CPU result does not), so
+            // broadcast the updated residual stream to all devices for the
+            // deferred post-norm consumers (next layer / final block), which
+            // pick their shard from pnd->next_input
+            for (int j = 0; j < n_device; ++j) {
+                pnd->next_input[j] = single_stream;
+            }
+        }
+        auto cur = ggml_reduce(ctx, ffn.data(), n_device, GGML_OP_ADD);
         cb(cur, "ffn_combined", il);
         ggml_build_forward_expand(graph, cur);
         return cur;
