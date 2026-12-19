@@ -412,6 +412,13 @@ struct HelperF16S final : public BaseHelper {
 };
 #endif
 
+// Helpers with a single-block load(), which the odd-block-size remainder paths in FlashQKV use.
+#if defined(__AVX512F__)
+template <typename T> constexpr bool iqk_is_f16_helper_v = std::is_same_v<T, HelperF16> || std::is_same_v<T, HelperF16S>;
+#else
+template <typename T> constexpr bool iqk_is_f16_helper_v = std::is_same_v<T, HelperF16>;
+#endif
+
 template <int D>
 struct HelperQ8KV final : public BaseHelper {
     using Base = BaseHelper;
@@ -1262,7 +1269,7 @@ struct FlashQKV {
                 vq[2*i+1] = F16::fmadd(vq[2*i+1], v1, vs3);
             }
             if constexpr (2*(n_step/2) < n_step) {
-                static_assert(std::is_same_v<VHelper, HelperF16>);
+                static_assert(iqk_is_f16_helper_v<VHelper>);
                 constexpr int last = n_step - 1;
                 v0 = vh.load(l+0, last);
                 vq[last] = F16::fmadd(vq[last], v0, vs0);
@@ -1370,7 +1377,7 @@ struct FlashQKV {
             }
         }
         if constexpr (2*(n_step/2) < n_step) {
-            static_assert(std::is_same_v<VHelper, HelperF16>);
+            static_assert(iqk_is_f16_helper_v<VHelper>);
             constexpr int last = n_step - 1;
             for (int l = 0; l < k_step; l += 4) {
                 v[0] = vh.load(l+0, last);
@@ -1445,7 +1452,7 @@ struct FlashQKV {
             }
         }
         if constexpr (2*(n_step/2) < n_step) {
-            static_assert(std::is_same_v<VHelper, HelperF16>);
+            static_assert(iqk_is_f16_helper_v<VHelper>);
             constexpr int last = n_step - 1;
             for (int l = 0; l < k_step; l += 4) {
                 v[0] = vh.load(l+0, last);
