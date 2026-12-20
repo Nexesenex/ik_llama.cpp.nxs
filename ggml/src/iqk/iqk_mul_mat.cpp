@@ -2837,11 +2837,47 @@ inline void iqk_f16_to_f32(int n, const ggml_fp16_t * x, float * y) {
         y[i] = GGML_FP16_TO_FP32(x[i]);
     }
 }
+
+static inline void iqk_iota_fill(int n, int32_t * dst) {
+    int j = 0;
+#if defined(__AVX2__)
+    auto vindex = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    for (; j + 7 < n; j += 8) {
+        _mm256_storeu_si256((__m256i *) (dst + j), vindex);
+        vindex = _mm256_add_epi32(vindex, _mm256_set1_epi32(8));
+    }
+#endif
+    for (; j < n; ++j) dst[j] = j;
+}
+
+static inline void iqk_score_c_add(int n_kv, float * score_c, const float * score, const int32_t * idx) {
+    int j = 0;
+#if defined(__AVX2__)
+    for (; j + 7 < n_kv; j += 8) {
+        const auto vidx = _mm256_loadu_si256((const __m256i *) (idx + j));
+        _mm256_storeu_ps(score_c + j, _mm256_add_ps(_mm256_loadu_ps(score_c + j), _mm256_i32gather_ps(score, vidx, 4)));
+    }
+#endif
+    for (; j < n_kv; ++j) score_c[j] += score[idx[j]];
+}
+
 void iqk_indexer_group_max(int n_b, int group_size, const float * score, float * group_score) {
     for (int b = 0; b < n_b; ++b) {
         const float * s = score + b*group_size;
         float mx = -INFINITY;
-        for (int i = 0; i < group_size; ++i) {
+        int i = 0;
+#if defined(__AVX2__)
+        __m256 vmax = _mm256_set1_ps(-INFINITY);
+        for (; i + 7 < group_size; i += 8) {
+            vmax = _mm256_max_ps(vmax, _mm256_loadu_ps(s + i));
+        }
+        float varr[8];
+        _mm256_storeu_ps(varr, vmax);
+        for (int lane = 0; lane < 8; ++lane) {
+            mx = fmaxf(mx, varr[lane]);
+        }
+#endif
+        for (; i < group_size; ++i) {
             mx = fmaxf(mx, s[i]);
         }
         group_score[b] = mx;
@@ -2857,19 +2893,29 @@ void iqk_indexer_group_max(int n_b, int group_size, const float * score, float *
 void iqk_indexer_group_keep(int n_kv, int n_b, int group_size, int n_top_groups,
         const int32_t * group_ids, float * score, uint32_t * kept) {
     const int nword = (n_b + 31)/32;
-    for (int i = 0; i < nword; ++i) {
-        kept[i] = 0;
-    }
+    std::memset(kept, 0, nword*sizeof(uint32_t));
     for (int j = 0; j < n_top_groups; ++j) {
         const int b = group_ids[j];
         if (b >= 0 && b < n_b) {
             kept[b >> 5] |= 1u << (b & 31);
         }
     }
-    for (int col = 0; col < n_kv; ++col) {
-        const int b = col/group_size;
+    // kept[] is constant within a group, so fill whole group runs at once
+    // (the previous per-element form also divided by group_size per column)
+    for (int b = 0; b < n_b; ++b) {
         if ((kept[b >> 5] & (1u << (b & 31))) == 0) {
-            score[col] = -INFINITY;
+            const int c0 = b*group_size;
+            const int c1 = std::min(c0 + group_size, n_kv);
+            int col = c0;
+#if defined(__AVX2__)
+            const __m256 vinf = _mm256_set1_ps(-INFINITY);
+            for (; col + 7 < c1; col += 8) {
+                _mm256_storeu_ps(score + col, vinf);
+            }
+#endif
+            for (; col < c1; ++col) {
+                score[col] = -INFINITY;
+            }
         }
     }
 }
@@ -2918,7 +2964,16 @@ void iqk_indexer_mask_row(const struct ggml_tensor * m, int iq, int first, int n
         iqk_f16_to_f32(n, (const ggml_fp16_t *)row + first, y);
     } else {
         auto n_visible = *(const int32_t *)row;
-        for (int j = 0; j < n; ++j) y[j] = first + j < n_visible ? 0.0f : -INFINITY;
+        const int n_zero = std::max(0, std::min(n, int(n_visible) - first));
+        std::memset(y, 0, n_zero*sizeof(float));
+        int j = n_zero;
+#if defined(__AVX2__)
+        const __m256 vinf = _mm256_set1_ps(-INFINITY);
+        for (; j + 7 < n; j += 8) {
+            _mm256_storeu_ps(y + j, vinf);
+        }
+#endif
+        for (; j < n; ++j) y[j] = -INFINITY;
     }
 }
 
@@ -2981,13 +3036,46 @@ void iqk_bucket_topk(int nval, int ntop, float * values, int * idx, int * idx_in
     // Oh, I did measure using the above commented out code, which assumes that
     // -inf values if present are at the end, and I saw no real performance difference.
     int ngood = 0, ninf = 0;
-    float max = values[0], min = values[0];
+    float max = -INFINITY, min = INFINITY;
+#if defined(__AVX2__)
+    {
+        // min/max over the good values in a separate pass, before the compaction
+        // below overwrites values[] in place (-inf entries excluded from min)
+        const __m256 vneginf = _mm256_set1_ps(-INFINITY);
+        const __m256 vposinf = _mm256_set1_ps(INFINITY);
+        __m256 vmax = vneginf;
+        __m256 vmin = vposinf;
+        int j = 0;
+        for (; j + 7 < nval; j += 8) {
+            const __m256 v = _mm256_loadu_ps(values + j);
+            vmax = _mm256_max_ps(vmax, v);
+            const __m256 vgood = _mm256_blendv_ps(vposinf, v, _mm256_cmp_ps(v, vneginf, _CMP_GT_OQ));
+            vmin = _mm256_min_ps(vmin, vgood);
+        }
+        float varr[8];
+        _mm256_storeu_ps(varr, vmax);
+        for (int lane = 0; lane < 8; ++lane) max = std::max(max, varr[lane]);
+        _mm256_storeu_ps(varr, vmin);
+        for (int lane = 0; lane < 8; ++lane) min = std::min(min, varr[lane]);
+        for (; j < nval; ++j) {
+            if (float v = values[j]; v > -INFINITY) {
+                max = std::max(max, v);
+                min = std::min(min, v);
+            }
+        }
+    }
+#else
+    for (int j = 0; j < nval; ++j) {
+        if (float v = values[j]; v > -INFINITY) {
+            max = std::max(max, v);
+            min = std::min(min, v);
+        }
+    }
+#endif
     for (int j = 0; j < nval; ++j) {
         if (float v = values[j]; v > -INFINITY) {
             values[ngood] = v;
             idx[ngood++] = j;
-            max = std::max(max, v);
-            min = std::min(min, v);
         } else {
             idx_inf[ninf++] = j;
         }
@@ -3438,14 +3526,14 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
             if (select_groups) {
                 iqk_indexer_group_max(n_b, group_size, score, group_score);
-                for (int j = 0; j < n_b; ++j) sorted[j] = j;
+                iqk_iota_fill(n_b, sorted);
                 std::partial_sort(sorted, sorted + n_top_k, sorted + n_b,
                         [group_score] (int32_t l, int32_t r) -> bool { return group_score[l] > group_score[r]; });
                 std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
                 if (top_k_out) {
                     const int n_top_out = (int) top_k_out->ne[0];
                     iqk_indexer_group_keep(n_kv, n_b, group_size, n_top_k, sorted, score, kept);
-                    for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+                    iqk_iota_fill(n_kv, sorted);
                     std::partial_sort(sorted, sorted + n_top_out, sorted + n_kv,
                             [score] (int32_t l, int32_t r) -> bool { return score[l] > score[r]; });
                     std::memcpy((char *)top_k_out->data + top_k_out->nb[1]*iq, sorted, n_top_out*sizeof(int32_t));
@@ -3472,7 +3560,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                     if ((bk_bits[b >> 5] & (1u << (b & 31))) == 0) score[j] = -INFINITY;
                 }
             }
-            for (int j = 0; j < n_kv; ++j) sorted[j] = j;
+            iqk_iota_fill(n_kv, sorted);
             if (c) {
                 if (m->type == GGML_TYPE_F16 && group_size > 1 && n_top_k % group_size == group_size - 1) {
                     const ggml_half h_boost = ggml_fp32_to_fp16(65504.f);
@@ -3515,7 +3603,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 } else {
                     iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                     auto idx = (const int32_t *)c->data;
-                    for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                    iqk_score_c_add(n_kv, score_c, score, idx);
                     std::partial_sort(sorted, sorted + n_top_k, sorted + n_kv, [score_c] (int32_t l, int32_t r) -> bool { return score_c[l] > score_c[r]; });
                 }
             } else {
@@ -3678,7 +3766,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                     int first_visible = 0;
                     for (; first_visible < n_kv && row[first_visible] != 0 && frow[first_visible] != h_boost; first_visible += group_size);
                     if (first_visible >= n_kv) {
-                        for (int j = 0; j < n_top_k; ++j) sorted[j] = j;
+                        iqk_iota_fill(n_top_k, sorted);
                     } else {
                         int last_visible = -1;
                         for (int j = first_visible + group_size-1; j < n_kv; j += group_size) {
@@ -3713,7 +3801,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                 } else {
                     iqk_indexer_mask_row(m, iq, 0, n_kv, score_c);
                     auto idx = (const int32_t *)c->data;
-                    for (int j = 0; j < n_kv; ++j) score_c[j] += score[idx[j]];
+                    iqk_score_c_add(n_kv, score_c, score, idx);
                 }
             }
             if (!done) {
