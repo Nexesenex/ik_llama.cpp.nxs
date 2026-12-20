@@ -312,11 +312,25 @@ void iqk_kda_impl(int32_t n_heads, int32_t gqa_ratio, int32_t repeat_type, int32
                 }
             }
 #endif
+#ifdef __AVX2__
+            {
+                const __m256 c1 = _mm256_set1_ps(beta_val);
+                const __m256 c3 = _mm256_set1_ps(scale);
+                const __m256 c4 = _mm256_set1_ps(attn_score);
+                for (int32_t row = 0; row < head_dim; row += 8) {
+                    const __m256 vv = _mm256_loadu_ps(v_t + row);
+                    const __m256 vp = _mm256_sub_ps(_mm256_mul_ps(vv, c1), _mm256_mul_ps(_mm256_loadu_ps(v_prime + row), c1));
+                    _mm256_storeu_ps(v_new_buf + row, vp);
+                    _mm256_storeu_ps(out_t + row, iqk_fmadd_ps(vp, c4, _mm256_mul_ps(_mm256_loadu_ps(out_val + row), c3)));
+                }
+            }
+#else
             for (int32_t row = 0; row < head_dim; ++row) {
                 const float v_new = v_t[row] * beta_val - v_prime[row] * beta_val;
                 v_new_buf[row] = v_new;
                 out_t[row] = out_val[row] * scale + v_new * attn_score;
             }
+#endif
 
 #ifdef __AVX2__
             auto vmin = _mm256_set1_ps(-1e6f);
