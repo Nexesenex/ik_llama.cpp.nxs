@@ -9511,6 +9511,36 @@ struct ggml_tensor * ggml_swiglu_oai(
     return result;
 }
 
+struct ggml_tensor * ggml_situ_glu(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        float                 beta,
+        float                 beta_linear) {
+
+    GGML_ASSERT(ggml_is_contiguous_1(a));
+    if (b) {
+        GGML_ASSERT(ggml_is_contiguous_1(b));
+        GGML_ASSERT(ggml_are_same_shape(a, b));
+        GGML_ASSERT(a->type == b->type);
+    }
+
+    int64_t ne[4] = {a->ne[0]/2, a->ne[1], a->ne[2], a->ne[3]};
+
+    struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, GGML_MAX_DIMS, b ? a->ne : ne, NULL, 0);
+
+    result->op   = GGML_OP_UNARY;
+    result->grad = NULL;
+    result->src[0] = a;
+    result->src[1] = b;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) GGML_UNARY_OP_SITU_GLU);
+    ggml_set_op_params_f32(result, 2, beta);
+    ggml_set_op_params_f32(result, 3, beta_linear);
+
+    return result;
+}
+
 // ggml_silu_back
 
 struct ggml_tensor * ggml_silu_back(
@@ -13894,7 +13924,7 @@ static struct ggml_tensor * ggml_unary_impl(
 
     struct ggml_tensor * result = inplace ? ggml_view_tensor(ctx, a) : ggml_dup_tensor(ctx, a);
 
-    if (op == GGML_UNARY_OP_SWIGLU || op == GGML_UNARY_OP_SWIGLU_OAI) {
+    if (op == GGML_UNARY_OP_SWIGLU || op == GGML_UNARY_OP_SWIGLU_OAI || op == GGML_UNARY_OP_SITU_GLU) {
         // SWIGLU/SWIGLU_OAI (single-source form) halve ne[0]; the ggml_swiglu* wrappers
         // construct their results manually and do not go through here
         result->ne[0] /= 2;
@@ -20347,6 +20377,85 @@ static void ggml_compute_forward_swiglu_oai_f32(
             assert(!isinf(x));
         }
 #endif
+    }
+}
+
+// ggml_compute_forward_situ_glu
+
+static void ggml_compute_forward_situ_glu_f32(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    char * src0_d = (char *) src0->data;
+    char * src1_d = (char *) (src1 ? src1->data : src0->data);
+    const size_t src0_o = src0->nb[1];
+    const size_t src1_o = src1 ? src1->nb[1] : src0->nb[1];
+
+    GGML_ASSERT(ggml_is_contiguous_1(src0));
+    GGML_ASSERT(ggml_is_contiguous_1(dst));
+
+    if (src1) {
+        GGML_ASSERT(ggml_is_contiguous_1(src1));
+        GGML_ASSERT(src0->type == src1->type);
+    }
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int nc = src1 ? src0->ne[0] : src0->ne[0] / 2;
+    const int nr = ggml_nrows(src0);
+
+    GGML_ASSERT(dst->ne[0] == nc);
+    GGML_ASSERT(ggml_nrows(dst) == nr);
+
+    const float beta         = ggml_get_op_params_f32(dst, 2);
+    const float beta_linear  = ggml_get_op_params_f32(dst, 3);
+
+    const int dr = (nr + nth - 1)/nth;
+
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int i1 = ir0; i1 < ir1; i1++) {
+        float * src0_p = (float *) (src0_d + i1*src0_o);
+        float * src1_p = (float *) (src1_d + i1*src1_o);
+        float * dst_p  = (float *) ((char *) dst->data + i1*(dst->nb[1]));
+
+        if (!src1) {
+            src1_p += nc;
+        }
+
+        for (int k = 0; k < nc; k++) {
+            const float gate = src0_p[k];
+            const float up   = src1_p[k];
+            // situ(gate,beta) = beta*tanh(gate/beta)*sigmoid(gate); beta<=0 (e.g. plain
+            // ggml_unary form, which carries no beta) falls back to plain SiLU on gate
+            const float g = beta > 0.0f
+                ? beta * tanhf(gate / beta) / (1.0f + expf(-gate))
+                : gate / (1.0f + expf(-gate));
+            const float u = beta_linear > 0.0f ? beta_linear * tanhf(up / beta_linear) : up;
+            dst_p[k] = g * u;
+        }
+    }
+}
+
+static void ggml_compute_forward_situ_glu(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+
+    switch (src0->type) {
+        case GGML_TYPE_F32:
+            {
+                ggml_compute_forward_situ_glu_f32(params, dst);
+            } break;
+        default:
+            {
+                GGML_ABORT("fatal error");
+            }
     }
 }
 
@@ -31675,6 +31784,10 @@ static void ggml_compute_forward_unary(
             {
                 ggml_compute_forward_swiglu_oai(params, dst);
             } break;
+        case GGML_UNARY_OP_SITU_GLU:
+            {
+                ggml_compute_forward_situ_glu(params, dst);
+            } break;
         case GGML_UNARY_OP_HARDSWISH:
             {
                 ggml_compute_forward_hardswish(params, dst);
@@ -35609,6 +35722,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
                 case GGML_UNARY_OP_SWIGLU:
                 case GGML_UNARY_OP_SWIGLU_OAI:
+                case GGML_UNARY_OP_SITU_GLU:
                 case GGML_UNARY_OP_ABS:
                 case GGML_UNARY_OP_SGN:
                 case GGML_UNARY_OP_STEP:

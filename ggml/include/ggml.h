@@ -1559,6 +1559,13 @@ extern "C" {
             float                 alpha,
             float                 limit);
 
+    GGML_API struct ggml_tensor * ggml_situ_glu(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 beta,
+            float                 beta_linear);
+
     // c + a*b. a and b must be broadcastable to c
     GGML_API struct ggml_tensor * ggml_fma(
             struct ggml_context * ctx,
