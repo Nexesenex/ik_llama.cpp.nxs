@@ -3823,6 +3823,10 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             }
             if (!done) {
                 iqk_bucket_topk(n_kv, n_top_k, score_c, sorted, idx_inf, k_n_bucket, counts, idx_aux);
+                // bucket_topk returns the right set in bucket order, while the prefill
+                // path partial_sorts by score; sort here so results do not depend on
+                // which path (i.e. on nth) happened to run
+                std::sort(sorted, sorted + n_top_k, [score_c] (int32_t l, int32_t r) { return score_c[l] > score_c[r]; });
             }
             std::memcpy((char *)dst->data + dst->nb[1]*iq, sorted, n_top_k*sizeof(int32_t));
         }
