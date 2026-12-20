@@ -1835,7 +1835,15 @@ void iqk_topk_moe(int n_experts, int n_experts_used, const float * logits,
         float norm = 1/sum;
         for (int j = 0; j < n_experts; ++j) weights[j] *= norm;
     } else {
-        for (int j = 0; j < n_experts; ++j) ids[j] = j;
+        int j = 0;
+#if defined(__AVX2__)
+        auto vindex = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        for (; j + 7 < n_experts; j += 8) {
+            _mm256_storeu_si256((__m256i *) (ids + j), vindex);
+            vindex = _mm256_add_epi32(vindex, _mm256_set1_epi32(8));
+        }
+#endif
+        for (; j < n_experts; ++j) ids[j] = j;
 
         std::partial_sort(ids, ids + n_experts_used, ids + n_experts,
                 [logits] (int i1, int i2) {
@@ -1844,16 +1852,51 @@ void iqk_topk_moe(int n_experts, int n_experts_used, const float * logits,
 
         float max = logits[ids[0]];
         float sum = 0;
-        for (int j = 0; j < n_experts_used; ++j) {
+        j = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+        {
+            const auto vmax  = _mm256_set1_ps(max);
+            auto vsum_used   = _mm256_setzero_ps();
+            for (; j + 7 < n_experts_used; j += 8) {
+                auto vidx = _mm256_loadu_si256((const __m256i *) (ids + j));
+                auto w = v_expf(_mm256_sub_ps(_mm256_i32gather_ps(logits, vidx, 4), vmax));
+                vsum_used = _mm256_add_ps(vsum_used, w);
+                _mm256_storeu_ps(weights + j, w);
+            }
+            float sum_tail = 0;
+            for (; j < n_experts_used; ++j) {
+                float p = expf(logits[ids[j]] - max);
+                weights[j] = p;
+                sum_tail += p;
+            }
+            sum = hsum_float_8(vsum_used) + sum_tail;
+            auto vsum_rest = _mm256_setzero_ps();
+            for (; j + 7 < n_experts; j += 8) {
+                auto vidx = _mm256_loadu_si256((const __m256i *) (ids + j));
+                vsum_rest = _mm256_add_ps(vsum_rest, v_expf(_mm256_sub_ps(_mm256_i32gather_ps(logits, vidx, 4), vmax)));
+            }
+            sum += hsum_float_8(vsum_rest);
+        }
+#endif
+        for (; j < n_experts_used; ++j) {
             float p = expf(logits[ids[j]] - max);
             weights[j] = p;
             sum += p;
         }
-        for (int j = n_experts_used; j < n_experts; ++j) {
+        for (; j < n_experts; ++j) {
             sum += expf(logits[ids[j]] - max);
         }
         float norm = 1/sum;
-        for (int j = 0; j < n_experts_used; ++j) weights[j] *= norm;
+        j = 0;
+#if defined(__AVX2__)
+        {
+            const auto vnorm = _mm256_set1_ps(norm);
+            for (; j + 7 < n_experts_used; j += 8) {
+                _mm256_storeu_ps(weights + j, _mm256_mul_ps(_mm256_loadu_ps(weights + j), vnorm));
+            }
+        }
+#endif
+        for (; j < n_experts_used; ++j) weights[j] *= norm;
     }
 }
 }
