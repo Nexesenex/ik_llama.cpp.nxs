@@ -4280,6 +4280,19 @@ inline static void ggml_vec_relu_f32 (const int n, float * y, const float * x) {
 #endif
     for (; i < n; ++i) y[i] = (x[i] > 0.f) ? x[i] : 0.f;
 }
+inline static void ggml_vec_clamp_f32(const int n, float * y, const float * x, const float min, const float max) {
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 vmin = _mm256_set1_ps(min);
+    const __m256 vmax = _mm256_set1_ps(max);
+    for (; i + 7 < n; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(x + i);
+        _mm256_storeu_ps(y + i, _mm256_max_ps(_mm256_min_ps(vx, vmax), vmin));
+    }
+#endif
+    for (; i < n; ++i) y[i] = MAX(MIN(x[i], max), min);
+}
+
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) {
     int i = 0;
 #if defined(__AVX__)
@@ -25753,9 +25766,7 @@ static void ggml_compute_forward_clamp_f32(
         float * dst_ptr  = (float *) ((char *)  dst->data + j*nb1);
         float * src0_ptr = (float *) ((char *) src0->data + j*nb01);
 
-        for (int i = 0; i < nc; i++) {
-            dst_ptr[i] = MAX(MIN(src0_ptr[i], max), min);
-        }
+        ggml_vec_clamp_f32(nc, dst_ptr, src0_ptr, min, max);
     }
 }
 
