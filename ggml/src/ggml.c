@@ -24955,13 +24955,9 @@ static void ggml_compute_forward_diag_f32(
 
         float * d = (float *)((char *)  dst->data + i3*nb3  + i2*nb2 + i1*nb1);
         float * s = (float *)((char *) src0->data + i3*nb03 + i2*nb02);
-        for (int i0 = 0; i0 < i1; i0++) {
-            d[i0] = 0;
-        }
+        memset(d, 0, i1 * sizeof(float));
         d[i1] = s[i1];
-        for (int i0 = i1+1; i0 < ne0; i0++) {
-            d[i0] = 0;
-        }
+        memset(d + i1 + 1, 0, (ne0 - i1 - 1) * sizeof(float));
     }
 }
 
