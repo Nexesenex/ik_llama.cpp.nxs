@@ -4,6 +4,7 @@
 #if defined IQK_IMPLEMENT
 
 #include "iqk_common.h"
+#include "iqk_utils.h"
 
 #include <cmath>
 #include <cstring>
@@ -217,7 +218,7 @@ void iqk_kda_impl(int32_t n_heads, int32_t gqa_ratio, int32_t repeat_type, int32
             for (int32_t i = 0; i < head_dim; i += 8) {
                 auto vq = _mm256_loadu_ps(q_t + i);
                 auto vk = _mm256_loadu_ps(k_t + i);
-                vqksum = _mm256_fmadd_ps(vk, vq, vqksum);
+                vqksum = iqk_fmadd_ps(vk, vq, vqksum);
             }
             kq_sum = hsum_float_8(vqksum);
 #else
@@ -289,8 +290,8 @@ void iqk_kda_impl(int32_t n_heads, int32_t gqa_ratio, int32_t repeat_type, int32
                     const __m256 vq = _mm256_set1_ps(q_t[col] * decay_buf[col]);
                     for (int32_t gi = 0; gi < ng; ++gi) {
                         const __m256 vs = _mm256_loadu_ps(state + g0*8 + 8*gi + col*head_dim);
-                        vp_acc[gi] = _mm256_fmadd_ps(vs, vk, vp_acc[gi]);
-                        ov_acc[gi] = _mm256_fmadd_ps(vs, vq, ov_acc[gi]);
+                        vp_acc[gi] = iqk_fmadd_ps(vs, vk, vp_acc[gi]);
+                        ov_acc[gi] = iqk_fmadd_ps(vs, vq, ov_acc[gi]);
                     }
                 }
                 for (int32_t gi = 0; gi < ng; ++gi) {
@@ -326,7 +327,7 @@ void iqk_kda_impl(int32_t n_heads, int32_t gqa_ratio, int32_t repeat_type, int32
                 for (int32_t row = 0; row < head_dim; row += 8) {
                     auto vs = _mm256_loadu_ps(state + col * head_dim + row);
                     auto vn = _mm256_loadu_ps(v_new_buf + row);
-                    vs = _mm256_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
+                    vs = iqk_fmadd_ps(vn, vk, _mm256_mul_ps(vs, vd));
                     auto mask_l = _mm256_cmp_ps(vs, vmin, _CMP_LT_OQ);
                     auto mask_u = _mm256_cmp_ps(vs, vmax, _CMP_GT_OQ);
                     vs = _mm256_or_ps(_mm256_and_ps(mask_l, vmin), _mm256_andnot_ps(mask_l, vs));

@@ -661,7 +661,7 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
                     auto vx = _mm256_loadu_ps(x0 + k);
                     auto vy = _mm256_loadu_ps(y + k);
 #ifdef __FMA__
-                    _mm256_storeu_ps(y + k, _mm256_fmadd_ps(vx, vs, vy));
+                    _mm256_storeu_ps(y + k, iqk_fmadd_ps(vx, vs, vy));
 #else
                     _mm256_storeu_ps(y + k, _mm256_add_ps(_mm256_mul_ps(vx, vs), vy));
 #endif
@@ -702,7 +702,7 @@ void iqk_mul_multi_add(struct ggml_tensor * dst, int ith, int nth) {
                 auto vx = _mm256_loadu_ps(x0 + k);
                 auto vy = _mm256_loadu_ps(y + k);
 #ifdef __FMA__
-                _mm256_storeu_ps(y + k, _mm256_fmadd_ps(vx, vs, vy));
+                _mm256_storeu_ps(y + k, iqk_fmadd_ps(vx, vs, vy));
 #else
                 _mm256_storeu_ps(y + k, _mm256_add_ps(_mm256_mul_ps(vx, vs), vy));
 #endif
@@ -1185,7 +1185,7 @@ inline float sum_row_squared(int ncols, const ggml_half * x) {
     for (; j + 7 < ncols; j += 8) {
         auto v = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x + j)));
 #ifdef __FMA__
-        vsum = _mm256_fmadd_ps(v, v, vsum);
+        vsum = iqk_fmadd_ps(v, v, vsum);
 #else
         vsum = _mm256_add_ps(_mm256_mul_ps(v, v), vsum);
 #endif
@@ -1207,7 +1207,7 @@ inline float sum_row_squared(int ncols, const ggml_bf16_t * x) {
         auto vi = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(x + j))), 16);
         auto v = _mm256_castsi256_ps(vi);
 #ifdef __FMA__
-        vsum = _mm256_fmadd_ps(v, v, vsum);
+        vsum = iqk_fmadd_ps(v, v, vsum);
 #else
         vsum = _mm256_add_ps(_mm256_mul_ps(v, v), vsum);
 #endif

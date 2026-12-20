@@ -238,6 +238,18 @@ static inline __m512 v_clamp_max(__m512 x, __m512 max) {
 }
 #endif // __AVX512__
 
+#if defined(__AVX2__)
+// FMA-less fallback so AVX2-only builds (no __FMA__) keep the vectorized
+// path with mul+add instead of failing to compile on _mm256_fmadd_ps
+static inline __m256 iqk_fmadd_ps(__m256 a, __m256 b, __m256 c) {
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(a, b, c);
+#else
+    return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+}
+#endif
+
 #if defined(__AVX2__) && defined(__FMA__)
 
 // adapted from arm limited optimized routine

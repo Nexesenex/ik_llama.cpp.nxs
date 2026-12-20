@@ -2336,7 +2336,7 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
             for (int i = 0; i < head_dim; i += 8) {
                 auto vq = _mm256_loadu_ps(q_t + i);
                 auto vk = _mm256_loadu_ps(k_t + i);
-                vqksum = _mm256_fmadd_ps(vk, vq, vqksum);
+                vqksum = iqk_fmadd_ps(vk, vq, vqksum);
             }
             const float kq_sum = hsum_float_8(vqksum);
 
@@ -2382,10 +2382,10 @@ IQK_NOINLINE void iqk_fused_delta_net_rows(int n_heads, int gqa_ratio, int repea
             for (int col = 0; col < head_dim; ++col) {
                 const auto vk = _mm256_set1_ps(k_t[col]);
                 float * sc = S + col * kRows;
-                const auto vs0 = _mm256_fmadd_ps(vn0, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  0), vd));
-                const auto vs1 = _mm256_fmadd_ps(vn1, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  8), vd));
-                const auto vs2 = _mm256_fmadd_ps(vn2, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 16), vd));
-                const auto vs3 = _mm256_fmadd_ps(vn3, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 24), vd));
+                const auto vs0 = iqk_fmadd_ps(vn0, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  0), vd));
+                const auto vs1 = iqk_fmadd_ps(vn1, vk, _mm256_mul_ps(_mm256_loadu_ps(sc +  8), vd));
+                const auto vs2 = iqk_fmadd_ps(vn2, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 16), vd));
+                const auto vs3 = iqk_fmadd_ps(vn3, vk, _mm256_mul_ps(_mm256_loadu_ps(sc + 24), vd));
                 _mm256_storeu_ps(sc +  0, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs0)));
                 _mm256_storeu_ps(sc +  8, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs1)));
                 _mm256_storeu_ps(sc + 16, _mm256_min_ps(vmax, _mm256_max_ps(vmin, vs2)));
@@ -2514,7 +2514,7 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
             for (int i = 0; i < head_dim; i += 8) {
                 auto vq = _mm256_loadu_ps(q_t + i);
                 auto vk = _mm256_loadu_ps(k_t + i);
-                vqksum = _mm256_fmadd_ps(vk, vq, vqksum);
+                vqksum = iqk_fmadd_ps(vk, vq, vqksum);
             }
             kq_sum = hsum_float_8(vqksum);
 #else
@@ -2584,8 +2584,8 @@ void iqk_fused_delta_net_impl(int n_heads, int gqa_ratio, int repeat_type, int n
                     const __m256 vq = _mm256_set1_ps(q_t[col]);
                     for (int gi = 0; gi < ng; ++gi) {
                         const __m256 vs = _mm256_loadu_ps(state + g0*8 + 8*gi + col*head_dim);
-                        vp_acc[gi] = _mm256_fmadd_ps(vs, vk, vp_acc[gi]);
-                        ov_acc[gi] = _mm256_fmadd_ps(vs, vq, ov_acc[gi]);
+                        vp_acc[gi] = iqk_fmadd_ps(vs, vk, vp_acc[gi]);
+                        ov_acc[gi] = iqk_fmadd_ps(vs, vq, ov_acc[gi]);
                     }
                 }
                 for (int gi = 0; gi < ng; ++gi) {
@@ -2965,7 +2965,7 @@ void iqk_bucket_topk(int nval, int ntop, float * values, int * idx, int * idx_in
     for (int i = 0; i < nbucket; ++i) counts[i] = 0;
     for (int j = 0; j < ngood/8; ++j) {
         auto v = _mm256_loadu_ps(values + 8*j);
-        auto xv = _mm256_fmadd_ps(v_av, v, v_bv);
+        auto xv = iqk_fmadd_ps(v_av, v, v_bv);
         auto iv = _mm256_cvtps_epi32(xv);
         iv = _mm256_min_epi32(iv, _mm256_set1_epi32(nbucket-1));
         iv = _mm256_max_epi32(iv, _mm256_setzero_si256());
@@ -3054,10 +3054,10 @@ template <int nrc_y> inline void iqk_mul_f32_f32_r(int n_per_row, int n_rows, si
             x += 32;
             for (int iy = 0; iy < nrc_y; ++iy) {
                 auto vy = _mm256_loadu_ps(y[iy] + 8*ib);
-                acc[iy] = _mm256_fmadd_ps(vx[0], _mm256_shuffle_ps(vy, vy, 0x00), acc[iy]);
-                acc[iy] = _mm256_fmadd_ps(vx[1], _mm256_shuffle_ps(vy, vy, 0x55), acc[iy]);
-                acc[iy] = _mm256_fmadd_ps(vx[2], _mm256_shuffle_ps(vy, vy, 0xaa), acc[iy]);
-                acc[iy] = _mm256_fmadd_ps(vx[3], _mm256_shuffle_ps(vy, vy, 0xff), acc[iy]);
+                acc[iy] = iqk_fmadd_ps(vx[0], _mm256_shuffle_ps(vy, vy, 0x00), acc[iy]);
+                acc[iy] = iqk_fmadd_ps(vx[1], _mm256_shuffle_ps(vy, vy, 0x55), acc[iy]);
+                acc[iy] = iqk_fmadd_ps(vx[2], _mm256_shuffle_ps(vy, vy, 0xaa), acc[iy]);
+                acc[iy] = iqk_fmadd_ps(vx[3], _mm256_shuffle_ps(vy, vy, 0xff), acc[iy]);
             }
         }
         for (int iy = 0; iy < nrc_y; ++iy) {
@@ -3331,7 +3331,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                         auto vw = _mm256_set1_ps(this_w[i]);
                         for (int k = 0; k < 4; ++k) {
                             auto relu = _mm256_max_ps(_mm256_setzero_ps(), _mm256_loadu_ps(kq_i + 8*k));
-                            acc[k] = _mm256_fmadd_ps(vw, relu, acc[k]);
+                            acc[k] = iqk_fmadd_ps(vw, relu, acc[k]);
                         }
                         kq_i += 32;
                     }
@@ -3369,7 +3369,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                             auto wi = _mm256_set1_ps(this_w[i]);
                             for (int j = 0; j < k_indexer_chunks/8; ++j) {
                                 auto relu = _mm256_max_ps(_mm256_setzero_ps(), _mm256_loadu_ps(kq_i + 8*j));
-                                acc[j] = _mm256_fmadd_ps(wi, relu, acc[j]);
+                                acc[j] = iqk_fmadd_ps(wi, relu, acc[j]);
                             }
                             kq_i += k_indexer_chunks;
                         }
@@ -3546,7 +3546,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
                     auto vw = _mm256_set1_ps(this_w[i]);
                     for (int j = 0; j < n_this_thread; j += 8) {
                         auto relu = _mm256_max_ps(vzero, _mm256_loadu_ps(kq_i + j));
-                        auto acc  = _mm256_fmadd_ps(vw, relu, _mm256_loadu_ps(score_th + j));
+                        auto acc  = iqk_fmadd_ps(vw, relu, _mm256_loadu_ps(score_th + j));
                         _mm256_storeu_ps(score_th + j, acc);
                     }
                     kq_i += n_this_thread;
