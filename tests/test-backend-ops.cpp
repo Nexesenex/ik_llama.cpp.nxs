@@ -766,6 +766,221 @@ struct test_set_rows : public test_case {
     }
 };
 
+// GGML_OP_SILU_BACK
+struct test_silu_back : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR2(type, ne);
+    }
+
+    test_silu_back(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {10, 10, 10, 10})
+        : type(type), ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * out = ggml_silu_back(ctx, a, b);
+        return out;
+    }
+};
+
+// GGML_OP_GLU
+struct test_glu : public test_case {
+    const ggml_glu_op op;
+    const std::array<int64_t, 4> ne;
+    const bool swapped;
+
+    std::string vars() override {
+        return "op=" + std::string(ggml_glu_op_name(op)) + "," + VAR_TO_STR(ne) + "," + VAR_TO_STR(swapped);
+    }
+
+    test_glu(ggml_glu_op op = GGML_GLU_OP_SWIGLU,
+            std::array<int64_t, 4> ne = {20, 10, 10, 10}, bool swapped = false)
+        : op(op), ne(ne), swapped(swapped) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * out = ggml_glu(ctx, a, op, swapped);
+        return out;
+    }
+};
+
+// GGML_OP_GROUPED_TOPK
+struct test_grouped_topk : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int num_groups;
+    const int num_top_groups;
+    const int nk;
+    const int topk_experts;
+
+    std::string vars() override {
+        return VARS_TO_STR5(ne, num_groups, num_top_groups, nk, topk_experts);
+    }
+
+    test_grouped_topk(std::array<int64_t, 4> ne = {128, 5, 1, 1}, int num_groups = 4, int num_top_groups = 2, int nk = 2, int topk_experts = 8)
+        : ne(ne), num_groups(num_groups), num_top_groups(num_top_groups), nk(nk), topk_experts(topk_experts) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * out = ggml_grouped_topk(ctx, a, num_groups, num_top_groups, nk, topk_experts);
+        return out;
+    }
+};
+
+// GGML_OP_MASK_TOPK (visible-mask form)
+struct test_visible_mask : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t n_rows;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, n_kv, n_rows);
+    }
+
+    test_visible_mask(ggml_type type = GGML_TYPE_F32, int64_t n_kv = 64, int64_t n_rows = 3)
+        : type(type), n_kv(n_kv), n_rows(n_rows) {}
+
+    ggml_tensor * nv_t = nullptr;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * nv = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_rows);
+        nv_t = nv;
+        ggml_tensor * out = ggml_visible_mask(ctx, nv, n_kv, type);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<int32_t> vis;
+        for (int64_t i = 0; i < n_rows; ++i) vis.push_back(int32_t((i + 1) * (n_kv / (n_rows + 1))));
+        ggml_backend_tensor_set(nv_t, vis.data(), 0, vis.size() * sizeof(int32_t));
+    }
+};
+
+// GGML_OP_MASK_TOPK (indexer-mask form)
+struct test_indexer_mask : public test_case {
+    const ggml_type type;
+    const int64_t n_kv;
+    const int64_t n_head;
+    const int64_t n_topk;
+
+    std::string vars() override {
+        return VARS_TO_STR4(type, n_kv, n_head, n_topk);
+    }
+
+    test_indexer_mask(ggml_type type = GGML_TYPE_F32, int64_t n_kv = 32, int64_t n_head = 4, int64_t n_topk = 8)
+        : type(type), n_kv(n_kv), n_head(n_head), n_topk(n_topk) {}
+
+    ggml_tensor * topk_t = nullptr;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, type, n_kv, n_head);
+        ggml_tensor * topk = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_topk, n_head);
+        topk_t = topk;
+        ggml_tensor * out = ggml_indexer_mask(ctx, mask, topk);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<int32_t> idx;
+        for (int64_t h = 0; h < n_head; ++h) {
+            for (int64_t j = 0; j < n_topk; ++j) idx.push_back(int32_t((j * 3 + h) % n_kv));
+        }
+        ggml_backend_tensor_set(topk_t, idx.data(), 0, idx.size() * sizeof(int32_t));
+    }
+};
+
+// GGML_OP_FUSED_RMS_RMS_ADD
+struct test_fused_rms_rms_add : public test_case {
+    const ggml_type type;
+    const std::array<int64_t, 4> ne;
+    const float eps;
+
+    std::string vars() override {
+        return VARS_TO_STR3(type, ne, eps);
+    }
+
+    test_fused_rms_rms_add(ggml_type type = GGML_TYPE_F32,
+            std::array<int64_t, 4> ne = {64, 8, 1, 1}, float eps = 1e-5f)
+        : type(type), ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x1 = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * x2 = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * c1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * c2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * out = ggml_fused_rms_rms_add(ctx, x1, c1, x2, c2, eps);
+        return out;
+    }
+};
+
+// GGML_OP_DELTA_NET (post-permute layout, as built by llama-delta-net)
+struct test_delta_net : public test_case {
+    const int64_t s_k;
+    const int64_t s_v;
+    const int64_t h_k;
+    const int64_t h_v;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR5(s_k, s_v, h_k, h_v, n_tokens);
+    }
+
+    test_delta_net(int64_t s_k = 64, int64_t s_v = 64, int64_t h_k = 2, int64_t h_v = 2, int64_t n_tokens = 4)
+        : s_k(s_k), s_v(s_v), h_k(h_k), h_v(h_v), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s_k, n_tokens, h_k, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s_k, n_tokens, h_k, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s_v, n_tokens, h_v, 1);
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_tokens, s_v, h_v, 1);
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, n_tokens, h_v, 1);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, s_v, s_v * h_v, 1, 1);
+        ggml_tensor * out = ggml_delta_net(ctx, q, k, v, g, beta, state, nullptr);
+        out->op_params[0] = 0; // repeat_type, as set by llama-delta-net
+        return out;
+    }
+};
+
+// GGML_OP_INDEXER_TOPK
+struct test_indexer_topk : public test_case {
+    const int64_t dim;
+    const int64_t n_kv;
+    const int64_t n_head;
+    const int64_t n_top_k;
+    const int64_t group_size; // 0 = plain decode-path topk
+
+    std::string vars() override {
+        return VARS_TO_STR5(dim, n_kv, n_head, n_top_k, group_size);
+    }
+
+    test_indexer_topk(int64_t dim = 64, int64_t n_kv = 256, int64_t n_head = 4, int64_t n_top_k = 32, int64_t group_size = 0)
+        : dim(dim), n_kv(n_kv), n_head(n_head), n_top_k(n_top_k), group_size(group_size) {}
+
+    ggml_tensor * mask_t = nullptr;
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * k = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, dim, n_kv);
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, dim, 1, n_head, 1);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_head);
+        ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, n_head);
+        mask_t = mask;
+        ggml_tensor * out = ggml_indexer_topk(ctx, k, q, w, mask, nullptr, GGML_UNARY_OP_RELU,
+                int(n_top_k), int(group_size), group_size > 0, nullptr);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        std::vector<int32_t> vis(n_head, int32_t(n_kv));
+        ggml_backend_tensor_set(mask_t, vis.data(), 0, vis.size() * sizeof(int32_t));
+    }
+};
+
 // GGML_OP_REPEAT
 struct test_repeat : public test_case {
     const ggml_type type;
@@ -2659,6 +2874,10 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
         }
     }
 
+    // IQ4_XS is the IQK prototype quant for these cases (mainline llama.cpp quant, extensively covered);
+    // plain IQ4_KS dispatch heap-corrupts in this harness (its repack paths need the iqk repack setup)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 64, 2, 256, { 8,  1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 16, 1, 4096, { 1,  1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,  128, { 8,  1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  83, 2,  128, { 8,  1}, {4, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  64, 2,   64, { 8,  1}, {4, 1}));
@@ -2716,6 +2935,27 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
     test_cases.emplace_back(new test_map_unary(GGML_TYPE_F32, { 4096, 512, 1, 1 }));
     test_cases.emplace_back(new test_map_binary());
     test_cases.emplace_back(new test_map_binary(GGML_TYPE_F32, { 4096, 512, 1, 1 }));
+    test_cases.emplace_back(new test_silu_back());
+    test_cases.emplace_back(new test_silu_back(GGML_TYPE_F32, { 4096, 512, 1, 1 }));
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_SWIGLU));
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_GEGLU_ERF));
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_REGLU));
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_GEGLU_QUICK));
+    test_cases.emplace_back(new test_glu(GGML_GLU_OP_SWIGLU, { 8192, 512, 1, 1 }, true));
+    test_cases.emplace_back(new test_grouped_topk());
+    test_cases.emplace_back(new test_grouped_topk({ 256, 32, 1, 1 }, 8, 2, 4, 16));
+    test_cases.emplace_back(new test_visible_mask(GGML_TYPE_F32));
+    test_cases.emplace_back(new test_visible_mask(GGML_TYPE_F16, 256, 4));
+    test_cases.emplace_back(new test_indexer_mask(GGML_TYPE_F32));
+    test_cases.emplace_back(new test_indexer_mask(GGML_TYPE_F16, 128, 2, 16));
+    test_cases.emplace_back(new test_fused_rms_rms_add(GGML_TYPE_F32));
+    test_cases.emplace_back(new test_fused_rms_rms_add(GGML_TYPE_F16));
+    test_cases.emplace_back(new test_fused_rms_rms_add(GGML_TYPE_BF16));
+    test_cases.emplace_back(new test_fused_rms_rms_add(GGML_TYPE_F16, { 4096, 32, 1, 1 }));
+    test_cases.emplace_back(new test_delta_net());
+    test_cases.emplace_back(new test_delta_net(64, 64, 2, 2, 32)); // n_tokens>=32: rows prompt path
+    test_cases.emplace_back(new test_indexer_topk());
+    test_cases.emplace_back(new test_indexer_topk(64, 256, 4, 2, 32)); // select_groups variant
 
     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10,  1,  1}, 5));
     test_cases.emplace_back(new test_diag_mask_inf(GGML_TYPE_F32, {10, 10, 10,  1}, 5));
