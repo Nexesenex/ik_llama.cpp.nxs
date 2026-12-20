@@ -571,7 +571,9 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
 #endif
         }
         barrier(barrier_data);
-        GGML_ABORT("Fatal error");
+        // Not fatal: return false so the caller falls back to the generic FA kernel,
+        // which handles any KV type (slowly) instead of aborting the whole graph.
+        return false;
     }
 
     auto key_positions = pos_k ? (const int32_t *)pos_k->data : nullptr;
@@ -637,17 +639,20 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             if (umask[first_k] == 0) break;
         }
         if (first_k == last_k) {
-            fprintf(stderr, "============================== %s: found empty attention mask: nek1 = %d, first_k = %d\n", __func__, nek1, first_k);
-            GGML_ABORT("Fatal error");
+            // Fully-masked first row (e.g. synthetic/random masks): skip the
+            // narrowing shortcut entirely and compute over the full range.
+            first_k = -1;
         }
-        for (; last_k > first_k; --last_k) {
+        for (; last_k > first_k && first_k >= 0; --last_k) {
             if (umask[last_k-1] == 0) break;
         }
         int non = 32*((last_k - first_k + 31)/32);
-        first_k = std::max(0, last_k - non);
+        if (first_k >= 0) {
+            first_k = std::max(0, last_k - non);
+        }
         last_k = std::min(first_k + non, nek1);
         //printf("nek1 = %d, first = %d, last = %d\n", nek1, first, last);
-        if (last_k - first_k <= 3*nek1/4 && (last_k - first_k)%32 == 0) {
+        if (first_k >= 0 && last_k - first_k <= 3*nek1/4 && (last_k - first_k)%32 == 0) {
             //printf("Reducing from %d to %d\n", nek1, last_k - first_k);
             k = (const void *)((const char *)k + first_k*stride_k);
             v = (const void *)((const char *)v + first_k*stride_v);
