@@ -5489,9 +5489,34 @@ inline static void ggml_vec_norm_inv_f32(const int n, float * s, const float * x
 inline static void ggml_vec_argmax_f32(const int n, int * s, const float * x) {
     float max = -INFINITY;
     int idx = 0;
-    for (int i = 0; i < n; ++i) {
-        max = MAX(max, x[i]);
-        if (max == x[i]) { idx = i; }
+    int i = 0;
+#if defined(__AVX2__)
+    // 8-wide running max with per-lane indices; cmp_ge keeps the later
+    // occurrence on ties, matching the scalar form's last-max-wins behaviour
+    __m256 vmax = _mm256_set1_ps(-INFINITY);
+    __m256i vidx = _mm256_setzero_si256();
+    __m256i vcur = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    const __m256i incr = _mm256_set1_epi32(8);
+    for (; i + 7 < n; i += 8) {
+        const __m256 vx = _mm256_loadu_ps(x + i);
+        const __m256 mask = _mm256_cmp_ps(vx, vmax, _CMP_GE_OQ);
+        vmax = _mm256_blendv_ps(vmax, vx, mask);
+        vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(mask));
+        vcur = _mm256_add_epi32(vcur, incr);
+    }
+    float varr[8];
+    int32_t iarr[8];
+    _mm256_storeu_ps(varr, vmax);
+    _mm256_storeu_si256((__m256i *) iarr, vidx);
+    for (int lane = 0; lane < 8; ++lane) {
+        if (varr[lane] > max || (varr[lane] == max && iarr[lane] > idx)) {
+            max = varr[lane];
+            idx = iarr[lane];
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        if (x[i] >= max) { max = x[i]; idx = i; }
     }
     *s = idx;
 }
