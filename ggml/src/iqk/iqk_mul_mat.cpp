@@ -3225,6 +3225,16 @@ size_t iqk_idx_topk_work_buffer_size(const struct ggml_tensor * dst, int nthread
         size = ggml_row_size(GGML_TYPE_F16, q->ne[0]) * q->ne[1] * q->ne[2];
     }
 #endif
+    // requant buffer (decision is thread-count-independent, see iqk_indexer_topk)
+    {
+        auto requant_type = MulMat::is_dequant_better(k->type, q->ne[1]);
+        if (requant_type != k->type) {
+            int nr = MulMat::num_rows(requant_type);
+            if (k->ne[1] % nr == 0 && k->ne[1] % k_indexer_chunks == 0 && k_indexer_chunks % nr == 0) {
+                size += ggml_row_size(requant_type, k->ne[0]) * k->ne[1];
+            }
+        }
+    }
     auto n_kv = iqk_indexer_n_kv(dst);
     size += n_kv * q->ne[1] * sizeof(float);
     size += n_kv * sizeof(float);
@@ -3302,7 +3312,12 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
     auto k_type = k->type;
     int num_k_rows = 1;
-    if (q->ne[2] >= nth) {
+    // The requant decision must not depend on nth (it previously sat inside the
+    // q->ne[2] >= nth partition branch, making scores thread-count-dependent:
+    // with fewer query rows than threads the kernel silently used exact F16
+    // scores instead of the requantized ones). Decide it unconditionally; both
+    // partition paths below account for the requant buffer in the work layout.
+    {
         auto requant_type = MulMat::is_dequant_better(k_type, q->ne[1]);
         iqk_trace_dispatch("indexer", k_type, (long)q->ne[1], requant_type);
         if (requant_type != k_type) {
@@ -3348,10 +3363,12 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
     auto k_data = k->data;
     auto k_nb1  = k->nb[1];
+    size_t requant_size = 0;
     if (k_type != k->type) {
         auto row_size = ggml_row_size(k_type, k->ne[0]);
         k_data = work_all;
-        work_all += row_size * k->ne[1];
+        requant_size = row_size * k->ne[1];
+        work_all += requant_size;
         int nk_tot = k->ne[1] / num_k_rows;
         int npt = (nk_tot + nth - 1)/nth;
         int first = npt*ith;
@@ -3636,7 +3653,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
     auto q_data = (const char *)q->data;
     auto qnb2 = q->nb[2];
     if (from_float) {
-        auto quantized = (char *)work_buffer;
+        auto quantized = (char *)work_buffer + requant_size;
         if (ith < q->ne[2]) {
             auto this_q = q_data + ith*q->nb[2];
             for (int ih = 0; ih < q->ne[1]; ++ih) from_float((const float *)(this_q + ih*q->nb[1]), quantized + quantize_size*ith + ih*row_size_q, q->ne[0]);
@@ -3647,7 +3664,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 
         barrier(barrier_data);
     }
-    auto kq = (float *)((char *)work_buffer + quantize_size*q->ne[2]);
+    auto kq = (float *)((char *)work_buffer + requant_size + quantize_size*q->ne[2]);
     auto kq_th = kq + first*q->ne[1];
     auto score = kq + k->ne[1]*q->ne[1];
     auto score_th = score + first;
@@ -3663,7 +3680,7 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
             auto this_q = q_data + iq*qnb2;
             auto this_w = (const float *)((const char *)w->data + w->nb[1]*iq);
             DataInfo info{kq_th, this_q, (size_t)n_this_thread, (size_t)row_size_q, 0, 1, nullptr, 0};
-            mm.mul_mat_NxM(k->ne[0], (const char *)k->data + first*k->nb[1], k->nb[1], info, n_this_thread, q->ne[1]);
+            mm.mul_mat_NxM(k->ne[0], (const char *)k_data + first*k_nb1, k_nb1, info, n_this_thread, q->ne[1]);
             if (!c) {
                 iqk_indexer_mask_row(m, iq, first, n_this_thread, score_th);
             } else {
