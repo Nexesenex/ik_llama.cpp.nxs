@@ -228,8 +228,22 @@ void iqk_kda_impl(int32_t n_heads, int32_t gqa_ratio, int32_t repeat_type, int32
 #endif
 
             const float beta_val = 1.0f / (1.0f + expf(-beta_raw));
-            for (int32_t col = 0; col < head_dim; ++col) {
-                decay_buf[col] = expf(fminf(g_t[col * layout.g[1]], 50.0f));
+#if defined(__AVX2__) && defined(__FMA__)
+            if (layout.g[1] == 1) {
+                const __m256 vmax = _mm256_set1_ps(50.0f);
+                int32_t col = 0;
+                for (; col < head_dim; col += 8) {
+                    _mm256_storeu_ps(decay_buf + col, v_expf(_mm256_min_ps(_mm256_loadu_ps(g_t + col), vmax)));
+                }
+                for (; col < head_dim; ++col) {
+                    decay_buf[col] = expf(fminf(g_t[col], 50.0f));
+                }
+            } else
+#endif
+            {
+                for (int32_t col = 0; col < head_dim; ++col) {
+                    decay_buf[col] = expf(fminf(g_t[col * layout.g[1]], 50.0f));
+                }
             }
 
             const float attn_score = kq_sum * scale;
