@@ -755,7 +755,16 @@ void fast_ht(int n, T * values) {
         }
         scale *= ksqrt2;
     }
-    for (int i = 0; i < n; ++i) values[i] *= scale;
+    int i = 0;
+#ifdef __AVX2__
+    if constexpr (std::is_same_v<T, float>) {
+        const __m256 vs = _mm256_set1_ps(scale);
+        for (; i + 7 < n; i += 8) {
+            _mm256_storeu_ps(values + i, _mm256_mul_ps(_mm256_loadu_ps(values + i), vs));
+        }
+    }
+#endif
+    for (; i < n; ++i) values[i] *= scale;
 }
 }
 
@@ -785,13 +794,25 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
             auto y = (      float *)dst->data + i0;
             auto s = (const float *)signs->data + j0;
             if (before) {
-                for (int j = 0; j < nh; ++j) y[j] = x[j] * s[j];
+                int j = 0;
+#if defined(__AVX2__)
+                for (; j + 7 < nh; j += 8) {
+                    _mm256_storeu_ps(y + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), _mm256_loadu_ps(s + j)));
+                }
+#endif
+                for (; j < nh; ++j) y[j] = x[j] * s[j];
             } else {
                 std::memcpy(y, x, nh*sizeof(float));
             }
             fast_ht(nh, y);
             if (!before) {
-                for (int j = 0; j < nh; ++j) y[j] *= s[j];
+                int j = 0;
+#if defined(__AVX2__)
+                for (; j + 7 < nh; j += 8) {
+                    _mm256_storeu_ps(y + j, _mm256_mul_ps(_mm256_loadu_ps(y + j), _mm256_loadu_ps(s + j)));
+                }
+#endif
+                for (; j < nh; ++j) y[j] *= s[j];
             }
         }
         return;
