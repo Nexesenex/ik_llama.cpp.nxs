@@ -22,6 +22,7 @@
 #include <cmath>
 #include <unordered_set>
 #include <atomic>
+#include "iqk_utils.h"
 
 namespace {
 inline uint32_t simple_gcd(uint32_t a, uint32_t b) {
@@ -40,13 +41,27 @@ inline void accumulate_qkv(int Dv, float& M, float& S, float Mj, float Sj, float
         } else {
             float c = exp(M - Mj);
             S = c*S + Sj;
-            for (int i = 0; i < Dv; ++i) Racc[i] = c*Racc[i] + R[i];
+            int i = 0;
+#if defined(__AVX2__)
+            const __m256 vc = _mm256_set1_ps(c);
+            for (; i + 7 < Dv; i += 8) {
+                _mm256_storeu_ps(Racc + i, iqk_fmadd_ps(_mm256_loadu_ps(Racc + i), vc, _mm256_loadu_ps(R + i)));
+            }
+#endif
+            for (; i < Dv; ++i) Racc[i] = c*Racc[i] + R[i];
         }
         M = Mj;
     } else {
         float c = exp(Mj - M);
         S += c*Sj;
-        for (int i = 0; i < Dv; ++i) Racc[i] += c*R[i];
+        int i = 0;
+#if defined(__AVX2__)
+        const __m256 vc = _mm256_set1_ps(c);
+        for (; i + 7 < Dv; i += 8) {
+            _mm256_storeu_ps(Racc + i, iqk_fmadd_ps(_mm256_loadu_ps(R + i), vc, _mm256_loadu_ps(Racc + i)));
+        }
+#endif
+        for (; i < Dv; ++i) Racc[i] += c*R[i];
     }
 }
 // Decode, one index list per KV head (indexer {nkv, nek2}). The lists are whole blocks of 128 cells,
@@ -107,14 +122,30 @@ bool iqk_fa_indexed_kv_heads(int int_type_k, int int_type_v, int Dk, int Dv, int
             float s = sinks[h];
             if (s > M) {
                 float m = expf(M - s);
-                for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                int i = 0;
+#if defined(__AVX2__)
+                const __m256 vm = _mm256_set1_ps(m);
+                for (; i + 7 < Dv; i += 8) {
+                    _mm256_storeu_ps(Racc + i, _mm256_mul_ps(_mm256_loadu_ps(Racc + i), vm));
+                }
+#endif
+                for (; i < Dv; ++i) Racc[i] *= m;
                 S = S*m + 1;
             } else {
                 S += expf(s - M);
             }
         }
         float norm = 1/S;
-        for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
+        {
+            int i = 0;
+#if defined(__AVX2__)
+            const __m256 vn = _mm256_set1_ps(norm);
+            for (; i + 7 < Dv; i += 8) {
+                _mm256_storeu_ps(Racc + i, _mm256_mul_ps(_mm256_loadu_ps(Racc + i), vn));
+            }
+#endif
+            for (; i < Dv; ++i) Racc[i] *= norm;
+        }
     }
     return true;
 }
