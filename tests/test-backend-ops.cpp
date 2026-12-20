@@ -808,6 +808,26 @@ struct test_glu : public test_case {
     }
 };
 
+// GGML_OP_UNARY (SITU_GLU, plain form via wrapper)
+struct test_situ_glu : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float beta;
+    const float beta_linear;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, beta, beta_linear);
+    }
+
+    test_situ_glu(std::array<int64_t, 4> ne = {20, 10, 10, 10}, float beta = 2.0f, float beta_linear = 3.0f)
+        : ne(ne), beta(beta), beta_linear(beta_linear) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * out = ggml_situ_glu(ctx, a, nullptr, beta, beta_linear);
+        return out;
+    }
+};
+
 // GGML_OP_GROUPED_TOPK
 struct test_grouped_topk : public test_case {
     const std::array<int64_t, 4> ne;
@@ -975,7 +995,13 @@ struct test_indexer_topk : public test_case {
     }
 
     void initialize_tensors(ggml_context * ctx) override {
-        test_case::initialize_tensors(ctx);
+        // positive inputs only: with relu scores, exact ties (incl. masses of
+        // relu-zeroed scores) are picked differently by the prefill partial_sort
+        // and decode bucket paths, which is legitimate - avoid ties here so the
+        // strict index comparison still catches real selection differences
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, 0.1f, 1.0f);
+        }
         std::vector<int32_t> vis(n_head, int32_t(n_kv));
         ggml_backend_tensor_set(mask_t, vis.data(), 0, vis.size() * sizeof(int32_t));
     }
@@ -2666,10 +2692,8 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
     // unary ops
     for (int v : {0, 1}) {
         for (int op = 0; op < GGML_UNARY_OP_COUNT; op++) {
-            if (op == GGML_UNARY_OP_SITU_GLU) {
-                // fork-specific op: only the fused mul-mat form exists, no plain GGML_OP_UNARY implementation
-                continue;
-            }
+            // GGML_UNARY_OP_SITU_GLU plain form: ggml_unary carries no beta params
+            // (kernel falls back to SiLU gate), covered explicitly by test_situ_glu below
             test_cases.emplace_back(new test_unary((ggml_unary_op) op, GGML_TYPE_F32, { 128, 10, 10, 10 }, v));
             test_cases.emplace_back(new test_unary((ggml_unary_op) op, GGML_TYPE_F32, { 7, 13, 19, 23 }, v));
             if (v == 0) {
@@ -2942,6 +2966,8 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_REGLU));
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_GEGLU_QUICK));
     test_cases.emplace_back(new test_glu(GGML_GLU_OP_SWIGLU, { 8192, 512, 1, 1 }, true));
+    test_cases.emplace_back(new test_situ_glu());
+    test_cases.emplace_back(new test_situ_glu({ 8192, 512, 1, 1 }, 0.5f, 0.0f));
     test_cases.emplace_back(new test_grouped_topk());
     test_cases.emplace_back(new test_grouped_topk({ 256, 32, 1, 1 }, 8, 2, 4, 16));
     test_cases.emplace_back(new test_visible_mask(GGML_TYPE_F32));
