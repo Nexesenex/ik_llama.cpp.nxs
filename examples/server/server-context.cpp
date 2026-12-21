@@ -5668,7 +5668,7 @@ void server_context::b_p_p(const int32_t n_ubatch, const int32_t n_batch,  int32
                         {"n_past",   slot.n_past - batch.n_tokens},
                         {"Tot", n_new_tokens},
                         // {"%_P", [&n_processed_total, &n_new_tokens]() { char buf[16]; snprintf(buf, sizeof(buf), "%.2f", (double)n_processed_total / n_new_tokens * 100); return std::string(buf); }()},
-                        {"%_P", [](float v) { char b[16]; snprintf(b,sizeof(b),"%.2f",v); return std::string(b); }((float)(slot.n_past - batch.n_tokens)/slot.n_prompt_tokens*100)},
+                        {"%_P", [](float v) { char b[16]; snprintf(b,sizeof(b),"%.2f",v); return std::string(b); }(slot.n_prompt_tokens > 0 ? (float)(slot.n_past - batch.n_tokens)/slot.n_prompt_tokens*100 : 0.0f)},
                         {"LB t/s",    std::round(lb_pp_tok_per_sec * 100) / 100},
                         {"CurPP t/s",    std::round(cur_pp_tok_per_sec * 100) / 100},
                     });
@@ -5847,7 +5847,7 @@ void server_context::speculative_decoding_accept() {
                 {"n_ctx",    n_ctx},
                 {"n_tok", n_processed},
                 {"pp_ms",    std::round(slot.t_prompt_processing * 100) / 100},
-                {"TotCurPP t/s",    std::round(n_processed * 1e3 / slot.t_prompt_processing * 100) / 100},
+                {"TotCurPP t/s",    std::round((slot.t_prompt_processing > 0.0 ? n_processed * 1e3 / slot.t_prompt_processing : 0.0) * 100) / 100},
             });
             if (params_base.ctx_checkpoints_tolerance <= 0 && params_base.do_checkpoint) {
                 create_checkpoint(slot);
@@ -5861,10 +5861,10 @@ void server_context::speculative_decoding_accept() {
         if (n_decoded_prev / 100 != (n_decoded_prev + (int32_t) ids.size()) / 100) {
             const int32_t n_decoded_new = n_decoded_prev + (int32_t) ids.size();
             const int32_t last_n_tokens = n_decoded_new - slot.n_decoded_at_batch_100;
-            const double tok_per_sec = last_n_tokens * 1e6 / (t_current - slot.t_start_batch_100);
+            const double tok_per_sec = (t_current > slot.t_start_batch_100) ? last_n_tokens * 1e6 / (t_current - slot.t_start_batch_100) : 0.0;
             slot.t_start_batch_100 = t_current;
             slot.n_decoded_at_batch_100 = n_decoded_new;
-            const double cur_tg_tok_per_sec = n_decoded_new * 1e6 / (t_current - slot.t_start_generation);
+            const double cur_tg_tok_per_sec = (t_current > slot.t_start_generation) ? n_decoded_new * 1e6 / (t_current - slot.t_start_generation) : 0.0;
             LOG_INFO("TG", {
                 {"n_p",   slot.n_past},
                 {"Dec",    n_decoded_new},
@@ -6087,8 +6087,9 @@ void server_context::send_token_results(completion_token_outputs& results, serve
 
     if (!released && slot.stopped_limit && !slot.stopped_eos && !slot.stopped_word) {
         const int last_n_tokens = (slot.n_decoded % 100 == 0) ? 100 : (slot.n_decoded % 100);
-        const double last_tok_per_sec = last_n_tokens * 1e6 / ((slot.t_start_generation + slot.t_token_generation * 1e3) - slot.t_start_batch_100);
-        const double cur_tg_tok_per_sec = slot.n_decoded * 1e6 / (slot.t_token_generation * 1e3);
+        const double last_tg_elapsed = (slot.t_start_generation + slot.t_token_generation * 1e3) - slot.t_start_batch_100;
+        const double last_tok_per_sec = (last_n_tokens > 0 && last_tg_elapsed > 0.0) ? last_n_tokens * 1e6 / last_tg_elapsed : 0.0;
+        const double cur_tg_tok_per_sec = slot.t_token_generation > 0.0 ? slot.n_decoded * 1e6 / (slot.t_token_generation * 1e3) : 0.0;
         LOG_INFO("TG_OK", {
             {"n_p",   slot.n_past},
             {"n_ctx",    n_ctx},
@@ -6648,7 +6649,7 @@ void server_context::p_b_t(int32_t & n_batch) {
                     {"n_ctx",    n_ctx},
                     {"n_tok", n_processed},
                     {"pp_ms",    std::round(slot.t_prompt_processing * 100) / 100},
-                    {"TotCurPP t/s",    std::round(n_processed * 1e3 / slot.t_prompt_processing * 100) / 100},
+                    {"TotCurPP t/s",    std::round((slot.t_prompt_processing > 0.0 ? n_processed * 1e3 / slot.t_prompt_processing : 0.0) * 100) / 100},
                     });
                 // create checkpoint after prompt processing ends
                 if (params_base.ctx_checkpoints_tolerance<=0 && params_base.do_checkpoint) {
@@ -6683,9 +6684,9 @@ void server_context::p_b_t(int32_t & n_batch) {
             }
 
             if (slot.n_decoded % 100 == 0) {
-                const double tok_per_sec = 100.0 * 1e6 / (t_current - slot.t_start_batch_100);
+                const double tok_per_sec = (t_current > slot.t_start_batch_100) ? 100.0 * 1e6 / (t_current - slot.t_start_batch_100) : 0.0;
                 slot.t_start_batch_100 = t_current;
-                const double cur_tg_tok_per_sec = slot.n_decoded * 1e6 / (t_current - slot.t_start_generation);
+                const double cur_tg_tok_per_sec = (t_current > slot.t_start_generation) ? slot.n_decoded * 1e6 / (t_current - slot.t_start_generation) : 0.0;
                 LOG_INFO("TG", {
                     {"n_p",   slot.n_past},
                     {"Dec",    slot.n_decoded},
