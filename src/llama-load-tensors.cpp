@@ -2221,7 +2221,7 @@ bool create_tensors_helper::create_maple_tensors(const LLM_TN & tn) {
     model.output_norm = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd});
     model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
     if (model.output == NULL) {
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     for (int i = 0; i < n_layer; ++i) {
@@ -2369,7 +2369,7 @@ bool create_tensors_helper::create_lfm2_tensors(const LLM_TN & tn) {
     model.output_norm = nullptr;
     model.output = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
     if (model.output == nullptr) {
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     for (int i = 0; i < n_layer; ++i) {
@@ -2414,7 +2414,7 @@ bool create_tensors_helper::create_lfm3_tensors(const LLM_TN & tn) {
     model.tok_norm = nullptr;
     model.output = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_NOT_REQUIRED);
     if (model.output == nullptr) {
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     bool first_rope_freqs = true;
@@ -6030,8 +6030,7 @@ bool create_tensors_helper::create_xing4_tensors(const LLM_TN & tn) {
     model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab},
             llama_model_loader::TENSOR_NOT_REQUIRED);
     if (!model.output) {
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab},
-                llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     uint32_t n_main = hparams.n_layer;
@@ -6140,8 +6139,7 @@ bool create_tensors_helper::create_kimi_k3_tensors(const LLM_TN & tn) {
     model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT, "weight"), {n_embd, n_vocab},
             llama_model_loader::TENSOR_NOT_REQUIRED);
     if (!model.output) {
-        model.output = create_tensor(ctx_output, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab},
-                llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     if (has_res) {
@@ -6277,8 +6275,7 @@ bool create_tensors_helper::create_raon1_tensors(const LLM_TN & tn) {
     model.output      = create_tensor(ctx_output, tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab},
             llama_model_loader::TENSOR_NOT_REQUIRED);
     if (!model.output) {
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab},
-                llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     for (uint32_t il = 0; il < hparams.n_layer; ++il) {
@@ -6386,8 +6383,7 @@ bool create_tensors_helper::create_raon1nano_tensors(const LLM_TN & tn) {
             llama_model_loader::TENSOR_NOT_REQUIRED);
     if (!model.output) {
         // tied output head
-        model.output = create_tensor(ctx_output_split, tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab},
-                llama_model_loader::TENSOR_DUPLICATED);
+        model.output = create_tied_output(tn, n_embd, n_vocab);
     }
 
     if (n_embd_ple > 0) {
