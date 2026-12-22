@@ -6266,7 +6266,7 @@ GGML_CALL size_t ggml_nbytes(const struct ggml_tensor * tensor) {
     }
     size_t nbytes;
     size_t blck_size = ggml_blck_size(tensor->type);
-    assert(blck_size != 0);
+    GGML_ASSERT(blck_size != 0);
     if (blck_size == 1) {
         nbytes = ggml_type_size(tensor->type);
         nbytes += type_traits[tensor->type].row_meta_size;
@@ -6334,13 +6334,13 @@ GGML_CALL size_t ggml_row_size(enum ggml_type type, int64_t ne) {
                           : type == GGML_TYPE_IQ3_KT ? (nt + 1)/2 + 12*nt : 16*nt;
         return GGML_PAD(type_traits[type].row_meta_size + ggml_type_size(type)*(ne/QK_K) + tail, 4);
     }
-    assert(ggml_blck_size(type) != 0);
+    GGML_ASSERT(ggml_blck_size(type) != 0);
     assert(ne % ggml_blck_size(type) == 0);
     return type_traits[type].row_meta_size + ggml_type_size(type)*ne/ggml_blck_size(type);
 }
 
 double ggml_type_sizef(enum ggml_type type) {
-    assert(ggml_blck_size(type) != 0);
+    GGML_ASSERT(ggml_blck_size(type) != 0);
     return ((double)(type_traits[type].type_size))/type_traits[type].blck_size;
 }
 
@@ -37624,7 +37624,7 @@ size_t ggml_quantize_chunk(
         GGML_ASSERT(imatrix != NULL);
     }
 
-    assert(ggml_blck_size(type) != 0);
+    GGML_ASSERT(ggml_blck_size(type) != 0);
     GGML_ASSERT(start % ggml_row_blck_size(type) == 0);
     GGML_ASSERT(start % n_per_row == 0);
 
