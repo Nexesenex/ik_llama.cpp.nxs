@@ -35504,12 +35504,16 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     const int64_t ne10 = node->src[1]->ne[0];  // L
                     const int64_t ne11 = node->src[1]->ne[1];  // Cin
 
-                    if ((node->src[0]->type == GGML_TYPE_F16 ||
-                         node->src[0]->type == GGML_TYPE_BF16) &&
+                    if (node->src[0]->type == GGML_TYPE_F16 &&
                         node->src[1]->type == GGML_TYPE_F32) {
                         const size_t ts = ggml_type_size(node->src[0]->type);
                         cur += ts*ne00*ne01*ne02;
                         cur += ts*ne10*ne11;
+                    } else if (node->src[0]->type == GGML_TYPE_BF16 &&
+                               node->src[1]->type == GGML_TYPE_F32) {
+                        // the BF16 forward converts kernel and src1 to float in wdata
+                        cur += sizeof(float)*ne00*ne01*ne02;
+                        cur += sizeof(float)*ne10*ne11;
                     } else if (node->src[0]->type == GGML_TYPE_F32 &&
                                node->src[1]->type == GGML_TYPE_F32) {
                         cur += sizeof(float)*ne00*ne01*ne02;
