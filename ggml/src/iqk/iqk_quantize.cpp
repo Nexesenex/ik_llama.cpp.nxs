@@ -9825,6 +9825,11 @@ void vec_dot_q8_0_r16_q8_0(int n, float * s, size_t bs, const void * vx, size_t 
     GGML_UNUSED(bs);
     GGML_UNUSED(bx);
     GGML_UNUSED(by);
+    // No mul_mat kernel is registered for Q8_0_R16 on builds without
+    // HAVE_FANCY_SIMD/HAVE_VNNI256 (see iqk_gemm_legacy_quants.cpp), so
+    // reaching here used to return with *s unwritten. Fail loudly instead
+    // of silently corrupting the generic mul_mat accumulator.
+    GGML_ABORT("vec_dot_q8_0_r16_q8_0: IQK mul_mat unavailable for Q8_0_R16 on this build");
 }
 
 void vec_dot_q8_k_r16_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
