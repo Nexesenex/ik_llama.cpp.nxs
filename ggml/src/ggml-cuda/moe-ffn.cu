@@ -64,11 +64,10 @@ struct ggml_cuda_moe_ffn_cpu_resource_state {
     ggml_backend_cuda_context * cuda_context = nullptr;
     cudaStream_t fill_stream = nullptr;
     std::deque<fill_request> fill_queue;
-    fill_request stuck_fill{};
+    std::deque<fill_request> stuck_fills;
     size_t queued_fill_bytes = 0;
     uint32_t fill_outstanding = 0;
     bool fill_active = false;
-    bool fill_stuck = false;
     bool fill_stopping = false;
     bool transport_stopped = false;
     bool accepting_fills = true;
@@ -331,10 +330,14 @@ static void ggml_cuda_moe_ffn_fill_worker(ggml_cuda_moe_ffn_cpu_resource_state *
                 for (auto & pending : cancelled) {
                     if (!pending.callbacks || !pending.callbacks->finish_fill || !pending.cache_context ||
                             !pending.callbacks->finish_fill(pending.cache_context, &pending.owner_job, false)) {
+                        // Keep draining the rest: dropping the remaining
+                        // reservations would strand their slots in COPYING
+                        // with fill_outstanding never reaching zero, so
+                        // stop_transport could never succeed. Park every
+                        // failed rollback for retry at stop time instead.
                         std::lock_guard<std::mutex> stuck_lock(resource->fill_mutex);
-                        resource->fill_stuck = true;
-                        resource->stuck_fill = std::move(pending);
-                        return;
+                        resource->stuck_fills.push_back(std::move(pending));
+                        continue;
                     }
                     std::lock_guard<std::mutex> stats_lock(resource->fill_mutex);
                     if (resource->fill_outstanding > 0) --resource->fill_outstanding;
@@ -353,8 +356,7 @@ static void ggml_cuda_moe_ffn_fill_worker(ggml_cuda_moe_ffn_cpu_resource_state *
             std::lock_guard<std::mutex> lock(resource->fill_mutex);
             resource->fill_active = false;
             if (result == ggml_cuda_moe_ffn_fill_result::ownership_unresolved) {
-                resource->fill_stuck = true;
-                resource->stuck_fill = std::move(request);
+                resource->stuck_fills.push_back(std::move(request));
             } else {
                 if (result == ggml_cuda_moe_ffn_fill_result::committed) {
                     ++resource->fills_completed;
@@ -365,7 +367,10 @@ static void ggml_cuda_moe_ffn_fill_worker(ggml_cuda_moe_ffn_cpu_resource_state *
             }
         }
         resource->fill_cv.notify_all();
-        if (result == ggml_cuda_moe_ffn_fill_result::ownership_unresolved) return;
+        // An unresolved fill does not exit the worker: jobs queued behind
+        // it must remain drainable when stopping, otherwise no thread is
+        // left to roll their reservations back and stop can never succeed.
+        // The failed job itself is parked in stuck_fills for stop_transport.
     }
 }
 
@@ -1332,14 +1337,27 @@ static bool ggml_cuda_moe_ffn_stop_transport(ggml_backend_cuda_context * ctx,
 
     if (cudaSetDevice(ctx->device) != cudaSuccess) return false;
     if (state.fill_stream && cudaStreamSynchronize(state.fill_stream) != cudaSuccess) return false;
-    if (state.fill_stuck) {
-        const auto stuck = state.stuck_fill;
-        if (!stuck.callbacks || !stuck.callbacks->finish_fill || !stuck.cache_context ||
-                !stuck.callbacks->finish_fill(stuck.cache_context, &stuck.owner_job, false)) return false;
-        std::lock_guard<std::mutex> lock(state.fill_mutex);
-        state.fill_stuck = false;
-        if (state.fill_outstanding > 0) --state.fill_outstanding;
-        state.stuck_fill = {};
+    {
+        std::deque<ggml_cuda_moe_ffn_cpu_resource_state::fill_request> stuck;
+        {
+            std::lock_guard<std::mutex> lock(state.fill_mutex);
+            stuck.swap(state.stuck_fills);
+        }
+        for (size_t i = 0; i < stuck.size(); ++i) {
+            auto & request = stuck[i];
+            if (!request.callbacks || !request.callbacks->finish_fill || !request.cache_context ||
+                    !request.callbacks->finish_fill(request.cache_context, &request.owner_job, false)) {
+                // Keep the failed job and everything behind it queued so
+                // a later stop attempt can retry the whole rollback.
+                std::lock_guard<std::mutex> lock(state.fill_mutex);
+                for (size_t j = i; j < stuck.size(); ++j) {
+                    state.stuck_fills.push_back(std::move(stuck[j]));
+                }
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(state.fill_mutex);
+            if (state.fill_outstanding > 0) --state.fill_outstanding;
+        }
     }
     {
         std::lock_guard<std::mutex> lock(state.fill_mutex);
