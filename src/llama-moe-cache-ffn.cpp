@@ -408,10 +408,12 @@ llama_moe_cache_ffn_state::layer_binding * llama_moe_cache_ffn_state::find_layer
 bool llama_moe_cache_ffn_state::build_layer_cpu_graph(layer_binding & layer,
         ggml_unary_op unary_op, float limit) {
 #ifdef GGML_USE_CUDA
-    if (layer.binding_id > 0) {
-        if (!ggml_backend_cuda_moe_ffn_unregister(layer.cuda_backend, layer.binding_id)) return false;
-        layer.binding_id = 0;
-    }
+    // First build only: a live binding cannot be unregistered while the
+    // fill transport is running (ggml_backend_cuda_moe_ffn_unregister
+    // refuses unless transport_stopped, i.e. at shutdown), so a rebuild
+    // here could never succeed. build_node() only calls this for layers
+    // without a binding; op/limit mismatches fall back to the stock FFN.
+    if (layer.binding_id > 0) return false;
     if (layer.cpu_buffer) { ggml_backend_buffer_free(layer.cpu_buffer); layer.cpu_buffer = nullptr; }
     if (layer.cpu_ctx) { ggml_free(layer.cpu_ctx); layer.cpu_ctx = nullptr; }
     layer.cpu_graph = nullptr;
@@ -504,9 +506,16 @@ ggml_tensor * llama_moe_cache_ffn_state::build_node(ggml_context * ctx, ggml_bac
             layout.bank_up_gate_storage != layer->layout.bank_up_gate_storage ||
             layout.flags != layer->layout.flags) return nullptr;
     if (!ggml_moe_ffn_unary_supported(layout.unary_op)) return nullptr;
-    if (layer->binding_id <= 0 || layer->layout.unary_op != layout.unary_op ||
-            layer->layout.limit != layout.limit) {
+    if (layer->binding_id <= 0) {
         if (!build_layer_cpu_graph(*layer, layout.unary_op, layout.limit)) return nullptr;
+    } else if (layer->layout.unary_op != layout.unary_op || layer->layout.limit != layout.limit) {
+        // Unary op and limit are arch-constant per layer (compile-time
+        // literal at every llm_build_moe_ffn call site; limit is
+        // swiglu_limit(il) from loaded hparams), so a mismatch here means
+        // a builder inconsistency: fall back to the stock FFN, exactly as
+        // the previous unregister-rebuild attempt did (it could never
+        // succeed against a live transport).
+        return nullptr;
     }
     ggml_tensor * op = ggml_moe_ffn(ctx, const_cast<ggml_tensor *>(layout.activation),
             const_cast<ggml_tensor *>(layout.selected_ids), const_cast<ggml_tensor *>(layout.route_weights),
