@@ -2176,6 +2176,98 @@ static void test_gemm_q8_k_r16_vnni_direct(int n, int nrc_x, int nrc_y) {
 }
 #endif
 
+// Direct IQ3_KS_R16 GEMM vs scalar reference. Random blocks are filled
+// directly (no repack round-trip): per 16-row group the kernel expects
+// float d[16] followed by nb block_iq3_ks_r16, group stride bx_w*16 with
+// bx_w = ggml_row_size(IQ3_KS_R16, n) (bytes per row). B activations are
+// block_q8_0_x4 arrays (random scales/quants); the reference dequantizes
+// both sides with the scalar kernel's formulas. n not a multiple of 128
+// exercises the tail path (nbl % 4 != 0). Runs whichever kernel tier the
+// build provides (AVX-512 / AVX2+VNNI / AVX2 / scalar).
+static void test_gemm_iq3_ks_r16_direct(int n, int nrc_x, int nrc_y) {
+    GGML_ASSERT(n % 32 == 0);
+    GGML_ASSERT(nrc_x % 16 == 0);
+    GGML_ASSERT(nrc_y >= 1 && nrc_y <= 8);
+    const int nb = n / 32;
+    const size_t bx_w = ggml_row_size(GGML_TYPE_IQ3_KS_R16, n); // bytes per row
+
+    std::vector<uint8_t> W((size_t)(nrc_x / 16) * bx_w * 16);
+    for (int g = 0; g < nrc_x / 16; ++g) {
+        uint8_t * base = W.data() + (size_t)g * bx_w * 16;
+        float * dptr = (float *)base;
+        for (int k = 0; k < 16; ++k)
+            dptr[k] = 0.05f * ((int)(g_rng() % 41) - 20);
+        block_iq3_ks_r16 * blk = (block_iq3_ks_r16 *)(dptr + 16);
+        for (int i = 0; i < nb; ++i) {
+            blk[i].extra = (uint32_t)g_rng();
+            for (auto & sc : blk[i].scales) sc = (uint8_t)(g_rng() & 0xff);
+            for (auto & q : blk[i].qs) q = (uint8_t)(g_rng() & 0xff);
+            for (auto & q : blk[i].qh) q = (uint8_t)(g_rng() & 0xff);
+        }
+    }
+
+    const int nbx4 = (nb + 3) / 4;
+    const size_t bx_B = (size_t)nbx4 * sizeof(block_q8_0_x4);
+    std::vector<block_q8_0_x4> B((size_t)nrc_y * nbx4);
+    for (auto & b : B) {
+        for (int j = 0; j < 4; ++j)
+            b.d[j] = GGML_FP32_TO_FP16(0.05f * ((int)(g_rng() % 41) - 20));
+        for (auto & q : b.qs) q = (int8_t)(g_rng() & 0xff);
+    }
+
+    std::vector<float> C((size_t)nrc_y * nrc_x, -1.f);
+    DataInfo info;
+    info.s   = C.data();
+    info.cy  = (const char *)B.data();
+    info.bs  = nrc_x;
+    info.by  = bx_B;
+    info.cur_y = 0;
+    info.ne11  = nrc_y;
+    info.row_mapping = nullptr;
+    iqk_test_gemm_iq3_ks_r16(n, W.data(), bx_w, info, nrc_x, nrc_y);
+
+    float max_err = 0.f, max_ref = 0.f;
+    size_t nbad = 0, first_bad = (size_t)-1;
+    for (int iy = 0; iy < nrc_y; ++iy) {
+        for (int r = 0; r < nrc_x; ++r) {
+            const uint8_t * base = W.data() + (size_t)(r / 16) * bx_w * 16;
+            const float * dptr = (const float *)base;
+            const block_iq3_ks_r16 * blk = (const block_iq3_ks_r16 *)(dptr + 16);
+            const int k = r % 16;
+            double s = 0.0;
+            for (int ib = 0; ib < nb; ++ib) {
+                const block_iq3_ks_r16 * b = &blk[ib];
+                const block_q8_0_x4 * y4 = &B[(size_t)iy * nbx4 + ib / 4];
+                const float yd = GGML_FP16_TO_FP32(y4->d[ib % 4]);
+                const int ul = ((b->scales[k & 7] >> (4 * (k >> 3))) & 0xf) | (((b->extra >> k) & 1) << 4);
+                const double dl = (double)dptr[k] * (double)(ul - 16);
+                const int8_t * values = iq3nl_values + (((b->extra >> (16 + k)) & 1) << 3);
+                int sumi = 0;
+                for (int c = 0; c < 32; ++c) {
+                    const int byte = k*4 + (c & 3) + (c >= 16 ? 64 : 0);
+                    const int pair = (c >> 2) & 3;
+                    const int idx = ((b->qs[byte] >> (2*pair)) & 3) | (((b->qh[k*4 + (c & 3)] >> (c >> 2)) & 1) << 2);
+                    sumi += (int)values[idx] * (int)y4->qs[32*(ib % 4) + c];
+                }
+                s += dl * (double)yd * (double)sumi;
+            }
+            float got = C[(size_t)iy * nrc_x + r];
+            float e = fabsf(got - (float)s);
+            if (!(e <= 1e-2f + 1e-4f * fabsf((float)s))) { if (nbad == 0) first_bad = (size_t)iy * nrc_x + r; ++nbad; }
+            if (e > max_err) max_err = e;
+            if (fabsf((float)s) > max_ref) max_ref = fabsf((float)s);
+        }
+    }
+    if (nbad == 0)
+        printf("  [OK, tolerated] gemm-iq3ksr16      n=%-5d nrc_x=%-3d nrc_y=%d : max|err|=%.4g (scale %.4g)\n",
+               n, nrc_x, nrc_y, (double)max_err, (double)max_ref);
+    else {
+        printf("  [FAIL] gemm-iq3ksr16      n=%-5d nrc_x=%-3d nrc_y=%d : %zu bad first@%zu (max|err|=%.4g scale %.4g)\n",
+               n, nrc_x, nrc_y, nbad, first_bad, (double)max_err, (double)max_ref);
+        ++g_failures;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test: fused MoE up-gate (iqk_moe_fused_up_gate) vs float reference.
 // Single expert, identity row_mapping, no bias, SiLU, no clamp. Covers the
@@ -5696,6 +5788,20 @@ int main(int argc, char ** argv) {
             for (int nrc_x : nx_d16) {
                 for (int nrc_y : ny_d16) {
                     test_gemm_iq4_xs_r16_direct(n, nrc_x, nrc_y);
+                }
+            }
+        }
+    }
+
+    {
+        printf("\n--- Test: direct IQ3_KS_R16 GEMM vs scalar (main + tail) ---\n");
+        int ns_iq3[] = {256, 160};
+        int nx_iq3[] = {16};
+        int ny_iq3[] = {1, 4};
+        for (int n : ns_iq3) {
+            for (int nrc_x : nx_iq3) {
+                for (int nrc_y : ny_iq3) {
+                    test_gemm_iq3_ks_r16_direct(n, nrc_x, nrc_y);
                 }
             }
         }

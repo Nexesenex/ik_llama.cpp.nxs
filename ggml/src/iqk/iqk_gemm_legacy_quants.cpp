@@ -4322,6 +4322,22 @@ static void mul_mat_iq3ks_r16_q8_0_x4(int n, const void * vx, size_t bx, const D
 #endif
 }
 
+// Mirrors iqk_test_gemm_mxfp4_r8 above; exercises the tier dispatcher
+// (AVX-512 / AVX2+VNNI / AVX2 / scalar, by build) used in production.
+extern "C" void iqk_test_gemm_iq3_ks_r16(int n, const void * vx, size_t bx,
+                                         const DataInfo& info, int nrc_x, int nrc_y) {
+    switch (nrc_y) {
+        case 1: mul_mat_iq3ks_r16_q8_0_x4<1>(n, vx, bx, info, nrc_x); break;
+        case 2: mul_mat_iq3ks_r16_q8_0_x4<2>(n, vx, bx, info, nrc_x); break;
+        case 3: mul_mat_iq3ks_r16_q8_0_x4<3>(n, vx, bx, info, nrc_x); break;
+        case 4: mul_mat_iq3ks_r16_q8_0_x4<4>(n, vx, bx, info, nrc_x); break;
+        case 5: mul_mat_iq3ks_r16_q8_0_x4<5>(n, vx, bx, info, nrc_x); break;
+        case 6: mul_mat_iq3ks_r16_q8_0_x4<6>(n, vx, bx, info, nrc_x); break;
+        case 7: mul_mat_iq3ks_r16_q8_0_x4<7>(n, vx, bx, info, nrc_x); break;
+        default: mul_mat_iq3ks_r16_q8_0_x4<8>(n, vx, bx, info, nrc_x); break;
+    }
+}
+
 template <int nrc_y>
 static void mul_mat_q2_0_q8_2_x4(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     Q8<nrc_y, block_q8_2_x4> q8(info);

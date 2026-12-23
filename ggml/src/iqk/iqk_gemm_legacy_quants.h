@@ -16,6 +16,8 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
 #ifdef __x86_64__
 extern "C" void iqk_test_gemm_mxfp4_r8(int n, const void * vx, size_t bx,
                                        const DataInfo& info, int nrc_x, int nrc_y);
+extern "C" void iqk_test_gemm_iq3_ks_r16(int n, const void * vx, size_t bx,
+                                         const DataInfo& info, int nrc_x, int nrc_y);
 #endif
 
 #endif
