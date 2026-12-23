@@ -1774,11 +1774,33 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     // raised (BF16 KV needs > 48 KiB at D = 128/256).
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
     auto set_shared_memory_limit = [&](fattn_kernel_mma_t kernel) {
-        static fattn_kernel_mma_t last_kernel[GGML_CUDA_MAX_DEVICES] = {};
+        // At most four kernel variants per instantiation (logit_softcap x
+        // rel-bias). Track the limit actually raised for each one instead
+        // of only the last variant used, so alternating variants do not
+        // re-set the attribute on every launch and a larger request for a
+        // known variant still raises it.
+        struct raised_limit {
+            fattn_kernel_mma_t kernel = nullptr;
+            size_t             nbytes = 0;
+        };
+        static raised_limit raised[GGML_CUDA_MAX_DEVICES][4] = {};
+        static int        raised_count[GGML_CUDA_MAX_DEVICES]   = {};
         const int dev = ggml_cuda_get_device();
-        if (last_kernel[dev] != kernel) {
-            CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
-            last_kernel[dev] = kernel;
+        for (int i = 0; i < raised_count[dev]; ++i) {
+            if (raised[dev][i].kernel == kernel) {
+                if (raised[dev][i].nbytes >= nbytes_shared_total) {
+                    return;
+                }
+                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                raised[dev][i].nbytes = nbytes_shared_total;
+                return;
+            }
+        }
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+        if (raised_count[dev] < 4) {
+            raised[dev][raised_count[dev]].kernel = kernel;
+            raised[dev][raised_count[dev]].nbytes = nbytes_shared_total;
+            ++raised_count[dev];
         }
     };
 #else
