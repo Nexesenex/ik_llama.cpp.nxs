@@ -8390,14 +8390,25 @@ bool create_tensors_helper::create_tensors() {
                     ctx_split, il);
             }
 
-            // Leftovers of a partially overridden FFN go whole on the layer's device, outside mem_used.
+            // Leftovers of a partially overridden FFN go whole on the layer's device.
             auto to_layer_device = [&] (ggml_tensor * & t, llama_split_tensor & split_t) {
                 if (t && split_tensors.find(t) != split_tensors.end()) {
+                    // default_layer_device is not sized for every code path
+                    // (e.g. it stays empty when never populated), so guard
+                    // the index instead of reading out of bounds.
+                    const int32_t dev = il >= 0 && (size_t) il < model.default_layer_device.size()
+                        ? model.default_layer_device[il] : model.main_gpu;
+                    GGML_ASSERT(dev >= 0 && (size_t) dev < cur_splits.size());
                     std::vector<int> layer_only(cur_splits.size(), 0);
-                    layer_only[model.default_layer_device[il]] = 1;
+                    layer_only[dev] = 1;
                     std::vector<size_t> mem_layer(mem_used.size(), 0);
                     prepare_split_tensors(-1, ctx_split, t, split_t, layer_only, mem_layer);
-                    t = split_t.tensor_splits[model.default_layer_device[il]];
+                    t = split_t.tensor_splits[dev];
+                    // Account the forced placement so later split decisions
+                    // do not overcommit this device's VRAM.
+                    if ((size_t) dev < mem_used.size()) {
+                        mem_used[dev] += ggml_nbytes(t);
+                    }
                 }
             };
 
