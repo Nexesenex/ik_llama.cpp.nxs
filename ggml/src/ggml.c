@@ -4041,9 +4041,10 @@ inline static void ggml_vec_norm_f32 (const int n, float * s, const float * x) {
 // 8-wide single-precision exp/log/erf for the activation kernels below.
 // Plain AVX/AVX2 intrinsics only (no SVML), so every x86 compiler can use
 // them. Verified against libm: exp max rel err 2.6e-7 over [-87, 88.37]
-// (clamped; overflow semantics match expf), log max rel err 2.7e-7 for
-// normal x > 0 (x <= 0 yields -inf, never silent finite garbage),
-// erf max abs err 5.1e-7.
+// (clamped in-range; specials match expf: overflow -> +inf, severe
+// underflow -> 0, NaN propagates), log max rel err 2.7e-7 for normal
+// x > 0 (x == 0 yields -inf, negative/NaN yield NaN, +inf yields +inf;
+// subnormals renormalized), erf max abs err 5.1e-7.
 inline static __m256 mm256_exp_ps(__m256 x) {
     __m256 log2e;
     __m256 ln2_hi;
@@ -4074,7 +4075,12 @@ inline static __m256 mm256_exp_ps(__m256 x) {
     q = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(r, q));
     p = q;
     e = _mm256_slli_epi32(_mm256_add_epi32(n, _mm256_set1_epi32(127)), 23);
-    return _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+    p = _mm256_mul_ps(p, _mm256_castsi256_ps(e));
+    /* match expf specials the input clamp would otherwise hide */
+    p = _mm256_blendv_ps(p, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, _mm256_set1_ps(88.72284f), _CMP_GT_OQ));
+    p = _mm256_blendv_ps(p, _mm256_setzero_ps(), _mm256_cmp_ps(x, _mm256_set1_ps(-87.33654f), _CMP_LT_OQ));
+    p = _mm256_blendv_ps(p, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    return p;
 }
 inline static __m256 mm256_log_ps(__m256 x) {
     __m256i ix;
@@ -4090,7 +4096,15 @@ inline static __m256 mm256_log_ps(__m256 x) {
     __m256i lt;
     __m256 m2;
     __m256i e2;
-    ix = _mm256_castps_si256(x);
+    __m256 absx;
+    __m256 sub;
+    __m256 xs;
+    /* subnormal inputs scaled by 2^23 into the normal range; 23*ln(2) is
+       subtracted from the result below (specials use the original x) */
+    absx = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+    sub  = _mm256_cmp_ps(absx, _mm256_set1_ps(1.17549435e-38f), _CMP_LT_OQ);
+    xs   = _mm256_blendv_ps(x, _mm256_mul_ps(x, _mm256_set1_ps(8388608.0f)), sub);
+    ix = _mm256_castps_si256(xs);
     ee = _mm256_sub_epi32(_mm256_srli_epi32(ix, 23), _mm256_set1_epi32(126));
     m = _mm256_castsi256_ps(_mm256_or_si256(
             _mm256_and_si256(ix, _mm256_set1_epi32(0x7fffff)),
@@ -4112,8 +4126,13 @@ inline static __m256 mm256_log_ps(__m256 x) {
     e = _mm256_cvtepi32_ps(ee);
     res = _mm256_add_ps(_mm256_mul_ps(e, _mm256_set1_ps(0.6931471805599453f)),
                         _mm256_add_ps(p, p));
-    bad = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LE_OQ);
+    res = _mm256_sub_ps(res, _mm256_blendv_ps(_mm256_setzero_ps(), _mm256_set1_ps(15.942385f), sub));
+    /* match logf specials */
+    bad = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_EQ_OQ);
     res = _mm256_blendv_ps(res, _mm256_set1_ps(-INFINITY), bad);
+    res = _mm256_blendv_ps(res, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, _mm256_set1_ps(INFINITY), _CMP_EQ_OQ));
+    res = _mm256_blendv_ps(res, _mm256_set1_ps(NAN), _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ));
+    res = _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
     return res;
 }
 inline static __m256 mm256_erf_ps(__m256 x) {
