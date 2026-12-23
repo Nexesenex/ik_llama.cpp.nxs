@@ -47,6 +47,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
         for (int i = threadIdx.x; i < rows*row_bytes/16; i += WARP_SIZE) {
             cp_async_cg_16<0>(dst + 16*i, src + 16*i);
         }
+        // The 16-byte copies drop a sub-16-byte tail of the flattened rows
+        // (row_bytes % 16 == 4 for some types at D=576); copy it directly
+        // so expansion never reads stale shared bytes.
+        for (int i = (rows*row_bytes/16)*16 + threadIdx.x; i < rows*row_bytes; i += WARP_SIZE) {
+            raw[i] = src[i];
+        }
     } else {
         constexpr int src_bytes = fattn_mma_raw_row_bytes<type_KV>(src_D);
         constexpr int unit = src_bytes % 16 == 0 && row_bytes % 16 == 0 ? 16 : 8;
@@ -63,6 +69,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_stage_inplace(
                 cp_async_cg_16<0>(dst + unit*i, ptr);
             } else {
                 cp_async_ca_8(dst + unit*i, ptr);
+            }
+        }
+        constexpr int tail_bytes = row_bytes - units*unit;
+        if constexpr (tail_bytes > 0) {
+            // The unit copies above drop the sub-unit tail
+            // (row_bytes % unit != 0, e.g. 4 bytes for some quant rows at
+            // segment widths on Turing); copy it per row so expansion
+            // never reads stale shared bytes.
+            for (int i = threadIdx.x; i < rows*tail_bytes; i += WARP_SIZE) {
+                const int r = i / tail_bytes;
+                const int c = i % tail_bytes;
+                raw[r*row_bytes + units*unit + c] = src[int64_t(r)*stride + units*unit + c];
             }
         }
     }
