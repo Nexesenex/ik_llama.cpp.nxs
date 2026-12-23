@@ -3888,18 +3888,33 @@ static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tens
 static bool ggml_cuda_can_batch_mmvq_id(const ggml_tensor * dst, int device) {
     if (dst->ne[2] < 2 || dst->ne[2] > MMVQ_MAX_BATCH_SIZE) return false;
     const auto * w = dst->src[0];
+    if (!w || !w->buffer) return false;
     // The NT launchers ignore n_tokens/ids_nb1 and always run a single token (grid.z == 1).
     if (w->type == GGML_TYPE_IQ4_NT || w->type == GGML_TYPE_IQ3_NT) return false;
     if (!ggml_cuda_mmvq_type_supported(w->type)) return false;
     const bool fused = dst->op == GGML_OP_MOE_FUSED_UP_GATE;
     if (fused && (dst->src[4] || dst->src[5] || !ggml_cuda_mmvq_unary_supported((ggml_unary_op)dst->op_params[0]))) return false;
     const auto * x = dst->src[fused ? 2 : 1];
+    const auto * ids = dst->src[fused ? 3 : 2];
+    if (!x || !ids) return false;
+    // The batched kernel addresses tokens only via blockIdx.z over
+    // dst->ne[2] with fixed per-token strides, so it assumes the
+    // mul_mat_id shape family: no fourth dimension anywhere, ids 2d with
+    // exactly one expert list per x token slice, and the dst token count
+    // matching x. ggml_mul_mat_id asserts these at graph construction,
+    // but check them here so this predicate is self-contained (the
+    // generic path handles every other shape correctly). A fused gate
+    // tensor must also match the up tensor exactly: the kernel template
+    // is instantiated for the up type and interprets gate rows with it.
+    if (dst->ne[3] != 1 || x->ne[3] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1) return false;
+    if (ids->ne[1] != x->ne[2] || x->ne[2] != dst->ne[2]) return false;
+    if (fused && dst->src[1] && (dst->src[1]->type != w->type || !ggml_are_same_shape(dst->src[1], w))) return false;
     if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x)) return false;
     if (!ggml_backend_buffer_is_cuda(w->buffer) || ((ggml_backend_cuda_buffer_context *)w->buffer->context)->device != device) return false;
     for (int j = 1; j <= (fused ? 3 : 2); ++j) {
-        if (dst->src[j] && dst->src[j]->buffer->buft != w->buffer->buft) return false;
+        if (dst->src[j] && (!dst->src[j]->buffer || dst->src[j]->buffer->buft != w->buffer->buft)) return false;
     }
-    return dst->buffer->buft == w->buffer->buft;
+    return dst->buffer && dst->buffer->buft == w->buffer->buft;
 }
 
 static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * next) {
