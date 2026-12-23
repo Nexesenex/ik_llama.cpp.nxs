@@ -16,6 +16,9 @@ void ggml_cuda_op_mul_multi_add(ggml_backend_cuda_context & ctx, ggml_tensor * d
 void ggml_cuda_op_multi_add_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const float * hc_scales = nullptr);
 
 // ADD -> MUL_MULTI_ADD [-> ADD] in one kernel (on by default, GGML_CUDA_FUSE_MOE_MERGE=0 disables).
-// add2 may be nullptr. Returns false without launching anything if the pattern is not covered.
+// add2 may be nullptr; sh_other is then the shared-expert tensor the
+// following unfused ADD will read, so the two-node form can refuse
+// fusions whose outputs would overwrite it before that ADD runs.
+// Returns false without launching anything if the pattern is not covered.
 bool ggml_cuda_fuse_moe_merge_enabled();
-bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * mmadd, ggml_tensor * add2);
+bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * mmadd, ggml_tensor * add2, const ggml_tensor * sh_other = nullptr);

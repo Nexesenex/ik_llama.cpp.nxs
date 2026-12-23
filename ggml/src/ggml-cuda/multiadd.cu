@@ -258,7 +258,7 @@ bool ggml_cuda_fuse_moe_merge_enabled() {
     return on;
 }
 
-bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * mmadd, ggml_tensor * add2) {
+bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * add1, ggml_tensor * mmadd, ggml_tensor * add2, const ggml_tensor * sh_other) {
     if (add1->op != GGML_OP_ADD || mmadd->op != GGML_OP_MUL_MULTI_ADD || mmadd->src[0] != add1) return false;
     const ggml_tensor * a = add1->src[0], * b = add1->src[1];
     const ggml_tensor * w = mmadd->src[1];
@@ -272,7 +272,7 @@ bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * ad
     if (mmadd->ne[0] != add1->ne[0] || mmadd->ne[1] != add1->ne[2] || mmadd->ne[2] != 1 || mmadd->ne[3] != 1) return false;
     if (scales && (scales->type != GGML_TYPE_F32 || !ggml_is_contiguous(scales) || ids->type != GGML_TYPE_I32 || ids->ne[0] != add1->ne[1])) return false;
 
-    const ggml_tensor * sh = nullptr;
+    const ggml_tensor * sh = sh_other;
     if (add2) {
         if (add2->op != GGML_OP_ADD || add2->type != GGML_TYPE_F32) return false;
         if (add2->src[0] == mmadd) sh = add2->src[1];
@@ -283,6 +283,10 @@ bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * ad
         // The kernel writes add1 (the expert sum) before it reads sh for the final add.
         // If they share storage, the write would destroy the shared-expert addend.
         if (sk_overlap(add1, sh)) return false;
+    } else if (sh) {
+        // Two-node form: the kernel writes add1 and mmadd before the
+        // following unfused ADD reads sh, so neither may alias sh storage.
+        if (sk_overlap(add1, sh) || sk_overlap(mmadd, sh)) return false;
     }
 
     // outputs: add1 (e), mmadd (r), add2 (f). Only exact aliasing with an input read at the same index is safe.
