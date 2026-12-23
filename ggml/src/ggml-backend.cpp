@@ -7,6 +7,7 @@
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
 
+#include <atomic>
 #include <cassert>
 #include <climits>
 #include <cstdarg>
@@ -1328,6 +1329,11 @@ struct ggml_backend_sched {
     bool only_active_experts;
     bool split_mode_tensor_parallel;
     bool is_async = false;
+    // Set when any split completes a non-noop node during the current
+    // top-level compute; cleared at compute entry and by
+    // ggml_backend_sched_take_nodes_executed(). Scheduler-owned (not
+    // per-backend) so failures can tell whether *any* backend executed.
+    std::atomic<bool> nodes_executed = false;
     bool debug;
     bool has_reduce = false;
 };
@@ -2493,6 +2499,15 @@ static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_back
     return false;
 }
 
+static void ggml_backend_sched_mark_executed(ggml_backend_sched_t sched, ggml_tensor ** nodes, int n_nodes) {
+    for (int i = 0; i < n_nodes; ++i) {
+        if (!ggml_is_noop(nodes[i])) {
+            sched->nodes_executed.store(true, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+
 static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_backend_t split_backend, ggml_backend_sched_split * split) {
     if (!sched->callback_eval) {
 //#if IK_PRINT_TIMING
@@ -2503,6 +2518,7 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
         if (ec != GGML_STATUS_SUCCESS) {
             return ec;
         }
+        ggml_backend_sched_mark_executed(sched, split->graph.nodes, split->graph.n_nodes);
     } else {
         // similar to ggml_backend_compare_graph_backend
         for (int j = 0; j < split->graph.n_nodes; j++) {
@@ -2533,6 +2549,7 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
+            ggml_backend_sched_mark_executed(sched, &split->graph.nodes[j0], j1 - j0 + 1);
 
             // TODO: pass backend to the callback, then the user can decide if they want to synchronize
             if (need == 1) {
@@ -3207,6 +3224,8 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 }
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    sched->nodes_executed.store(false, std::memory_order_relaxed);
+
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }
@@ -3231,6 +3250,10 @@ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     // reset the current copy to 0 so that the graphs will be similar during generation
     // necessary for CUDA graphs
     sched->cur_copy = 0;
+}
+
+bool ggml_backend_sched_take_nodes_executed(ggml_backend_sched_t sched) {
+    return sched ? sched->nodes_executed.exchange(false, std::memory_order_relaxed) : false;
 }
 
 void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data) {

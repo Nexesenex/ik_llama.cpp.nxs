@@ -9300,6 +9300,7 @@ static void llama_graph_compute(
     // compute starts clean. On failure they are left for the caller's catch
     // block, which decides whether retrying the ubatch is safe.
     (void) ggml_backend_cuda_take_capture_oom();
+    (void) ggml_backend_sched_take_nodes_executed(lctx.sched);
 #endif
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
@@ -10269,6 +10270,13 @@ static int llama_decode_internal(
 #ifdef GGML_USE_CUDA
             capture_oom = ggml_backend_cuda_take_capture_oom();
 #endif
+            // The CUDA capture flag only tracks CUDA splits: an earlier
+            // CPU split of this ubatch may already have mutated recurrent
+            // state in place, which rollback_kv cannot undo. The
+            // scheduler flag covers splits on every backend.
+            if (ggml_backend_sched_take_nodes_executed(lctx.sched)) {
+                capture_oom = false;
+            }
             const bool is_oom = std::string(e.what()).find("out of memory") != std::string::npos;
             const bool alloc_failed = std::string(e.what()).find("graph allocation failed") != std::string::npos;
             if (is_oom && (capture_oom || alloc_failed)) {

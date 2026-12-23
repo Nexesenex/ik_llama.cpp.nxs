@@ -222,6 +222,13 @@ extern "C" {
     GGML_API enum ggml_status     ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
     GGML_API void                 ggml_backend_sched_synchronize(ggml_backend_sched_t sched);
 
+    // True if any non-noop node of any split completed during the current
+    // top-level graph compute on this scheduler. Consuming call: the flag
+    // is cleared by the query (and at the start of the next top-level
+    // compute). Lets callers distinguish "failed before anything ran,
+    // safe to retry" from "some split already executed" across backends.
+    GGML_API bool                 ggml_backend_sched_take_nodes_executed(ggml_backend_sched_t sched);
+
     // Reset all assignments and allocators - must be called before changing the node backends
     GGML_API void                 ggml_backend_sched_reset(ggml_backend_sched_t sched);
 
