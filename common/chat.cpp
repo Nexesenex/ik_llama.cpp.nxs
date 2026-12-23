@@ -3080,7 +3080,11 @@ static common_chat_params common_chat_params_init_muse_glimmer_15(const common_c
         auto preamble   = p.zero_or_more(reasoning | commentary);
         auto answer     = p.rule("answer", p.literal(" to=user") + msg + p.content(p.until("<|eot|>")) + p.optional(eot));
 
-        if (has_response_format) {
+        // A required tool call takes precedence over a JSON-schema response
+        // format: with both present, forcing pure JSON would silently
+        // discard tool_choice=required. Schema-only clients (no tools, or
+        // tool_choice=none) are unaffected.
+        if (has_response_format && !(has_tools && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED)) {
             auto response_json = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
             auto response_body = (p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json;
             auto response_msg  = p.rule("response-format", p.literal(" to=user") + msg + response_body + p.optional(eot));
@@ -3092,6 +3096,7 @@ static common_chat_params common_chat_params_init_muse_glimmer_15(const common_c
                                 p.tool_arg_close(p.literal("</atem:parameter>"));
 
             auto tool_choice = p.choice();
+            bool any_tool    = false;
             size_t tool_index = 0;
             foreach_function(inputs.tools, [&](const json & tool) {
                 const auto &      function = tool.at("function");
@@ -3105,7 +3110,20 @@ static common_chat_params common_chat_params_init_muse_glimmer_15(const common_c
 
                 auto args = p.eps();
                 if (schema.contains("properties") && schema.at("properties").is_object() && !schema.at("properties").empty()) {
-                    auto arg_choices = p.choice();
+                    auto arg_choices  = p.choice();
+                    auto required_seq = p.eps();
+                    // Presence of required[] parameters is enforced by the
+                    // grammar below (each required parameter exactly once,
+                    // in properties order, before any optional ones);
+                    // optional parameters remain free-order via zero_or_more.
+                    std::vector<std::string> required_names;
+                    if (schema.contains("required") && schema.at("required").is_array()) {
+                        for (const auto & req : schema.at("required")) {
+                            if (req.is_string()) {
+                                required_names.push_back(req.get<std::string>());
+                            }
+                        }
+                    }
                     size_t param_index = 0;
                     for (const auto & prop : schema.at("properties").items()) {
                         const std::string & key         = prop.key();
@@ -3129,12 +3147,18 @@ static common_chat_params common_chat_params_init_muse_glimmer_15(const common_c
                                p.space() +
                                p.tool_arg_close(p.literal("</atem:parameter>")));
 
-                        arg_choices |= p.rule("glimmer-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
+                        auto arg_parser = p.rule("glimmer-arg-" + std::to_string(tool_index) + "-" + std::to_string(param_index++),
                             p.tool_arg(
                                 p.tool_arg_open(p.literal("<atem:parameter name=\"") + p.tool_arg_name(p.literal(key)) + p.literal("\">")) +
                                 value_parser) + p.space());
+
+                        if (std::find(required_names.begin(), required_names.end(), key) != required_names.end()) {
+                            required_seq = required_seq + arg_parser;
+                        } else {
+                            arg_choices |= arg_parser;
+                        }
                     }
-                    args = p.zero_or_more(arg_choices);
+                    args = required_seq + p.zero_or_more(arg_choices);
                 }
 
                 auto open = p.tool_open(p.literal(" to=") + p.tool_name(p.literal(name)) + msg);
@@ -3144,8 +3168,15 @@ static common_chat_params common_chat_params_init_muse_glimmer_15(const common_c
                     p.literal("<atem:invoke name=\"" + name + "\">") + p.space() +
                     p.tool_args(args) +
                     p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
+                any_tool = true;
                 tool_choice |= p.rule("glimmer-tool-" + std::to_string(tool_index++), call);
             });
+
+            if (!any_tool) {
+                // No function tool was usable; fall back to plain answer
+                // parsing instead of a trigger rule over an empty choice.
+                return preamble + p.optional(start + answer) + p.end();
+            }
 
             auto more       = inputs.parallel_tool_calls ? p.zero_or_more(eom + preamble + start + tool_choice) : p.eps();
             auto tool_calls = p.trigger_rule("tool-call", tool_choice + more + p.optional(eot | eom));
