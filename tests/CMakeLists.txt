@@ -257,7 +257,7 @@ target_include_directories(test-quant-scale PRIVATE ${PROJECT_SOURCE_DIR}/ggml/s
 
 # compares every backend against the CPU backend (needs a GPU build to test anything)
 # also added a lot of pure CPU tests since this commmit
-llama_target_and_test(test-backend-ops.cpp)
+llama_target_and_test(test-backend-ops.cpp ARGS -b CPU)
 
 # llama_target_and_test(test-opt.cpp) # SLOW
 
