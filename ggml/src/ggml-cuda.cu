@@ -6284,21 +6284,32 @@ GGML_CALL static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 #ifdef USE_CUDA_GRAPH
 
 static inline ggml_cuda_graph * ggml_cuda_get_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
-    auto & graph = ctx.cuda_graphs[{uintptr_t(cgraph->nodes[0]), cgraph->n_nodes}];
+    const auto key = std::make_pair(uintptr_t(cgraph->nodes[0]), cgraph->n_nodes);
+    auto & graph = ctx.cuda_graphs[key];
     if (!graph) {
         graph = std::make_unique<ggml_cuda_graph>();
     }
-    if (ctx.max_graphs > 0) {
-        graph->last_used_time = ggml_time_us();
-        if (ctx.cuda_graphs.size() > size_t(ctx.max_graphs)) {
-            auto lru = ctx.cuda_graphs.begin();
-            for (auto it = ctx.cuda_graphs.begin(); it != ctx.cuda_graphs.end(); ++it) {
-                if (it->second->last_used_time < lru->second->last_used_time) {
-                    lru = it;
-                }
+    // Always track recency: the limit can be lowered at runtime via
+    // -cuda max-graphs, and eviction must not rely on timestamps that
+    // were never stamped while no limit was set.
+    graph->last_used_time = ggml_time_us();
+    // max_graphs <= 0 historically meant unbounded, which grows the
+    // cache by one retained graph per distinct topology for the lifetime
+    // of a long-running server. Keep that behaviour for realistic
+    // topology counts, but impose a hard safety ceiling.
+    const int limit = ctx.max_graphs > 0 ? ctx.max_graphs : 1024;
+    if (ctx.cuda_graphs.size() > size_t(limit)) {
+        // Evict the least recently used graph other than the one just
+        // looked up: erasing the current entry would leave `graph`
+        // dangling, which is reachable on last-used timestamp ties.
+        auto lru = ctx.cuda_graphs.begin();
+        if (lru->first == key) ++lru;
+        for (auto it = ctx.cuda_graphs.begin(); it != ctx.cuda_graphs.end(); ++it) {
+            if (it->first != key && it->second->last_used_time < lru->second->last_used_time) {
+                lru = it;
             }
-            ctx.cuda_graphs.erase(lru);
         }
+        ctx.cuda_graphs.erase(lru);
     }
     return graph.get();
 }
