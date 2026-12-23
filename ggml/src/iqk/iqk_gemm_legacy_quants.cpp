@@ -4111,6 +4111,9 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
                     const __m256i e = _mm256_set1_epi32((int)extra);
                     const __m256i ul = _mm256_or_si256(_mm256_cvtepu8_epi32(nib),
                         _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(e, half == 0 ? cnt_s0 : cnt_s1), one), 4));
+                    const __m256i pg = _mm256_and_si256(
+                        _mm256_sub_epi32(_mm256_setzero_si256(),
+                            _mm256_and_si256(_mm256_srlv_epi32(e, half == 0 ? cnt_p0 : cnt_p1), one)), pgmask);
                     const __m256 dl = _mm256_mul_ps(_mm256_loadu_ps(dh),
                         _mm256_cvtepi32_ps(_mm256_sub_epi32(ul, sixteen)));
 
@@ -4122,10 +4125,12 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
 
                     __m256i vA[4], vB[4];
                     for (int p = 0; p < 4; ++p) {
-                        const __m256i iA = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(qA, 2 * p), m3),
-                            _mm256_and_si256(_mm256_slli_epi32(hA4, p), m4h));
-                        const __m256i iB = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(qB, 2 * p), m3),
-                            _mm256_and_si256(_mm256_slli_epi32(hB4, p), m4h));
+                        const __m256i iA = _mm256_or_si256(pg, _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi32(qA, 2 * p), m3),
+                            _mm256_and_si256(_mm256_srli_epi32(hA4, p), m4h)));
+                        const __m256i iB = _mm256_or_si256(pg, _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi32(qB, 2 * p), m3),
+                            _mm256_and_si256(_mm256_srli_epi32(hB4, p), m4h)));
                         vA[p] = _mm256_shuffle_epi8(values_biased, iA);
                         vB[p] = _mm256_shuffle_epi8(values_biased, iB);
                     }
@@ -4133,8 +4138,8 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
                         const int8_t * yqs = q8.y[iy][ib4].qs + 32 * k;
                         const float yd = d8[4 * iy + k];
                         // signed sum of the 32 activation bytes (for the +64 bias correction)
-                        __m128i ys_lo = _mm_loadu_si128((const __m128i *)yqs + 0);
-                        __m128i ys_hi = _mm_loadu_si128((const __m128i *)yqs + 16);
+                        __m128i ys_lo = _mm_loadu_si128((const __m128i *)yqs);
+                        __m128i ys_hi = _mm_loadu_si128((const __m128i *)(yqs + 16));
                         const __m256i ps = _mm256_add_epi32(
                             _mm256_madd_epi16(_mm256_cvtepi8_epi16(ys_lo), ones16),
                             _mm256_madd_epi16(_mm256_cvtepi8_epi16(ys_hi), ones16));
@@ -4155,7 +4160,6 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
             // tail: nbl % 4 != 0 (n % 128 != 0)
             for (int ib = 4 * nb4; ib < nbl; ++ib) {
                 uint32_t extra = iq3[ib].extra;
-                const block_q8_0_x4 * y4 = (const block_q8_0_x4 *)q8.y[0] + ib / 4;
                 const int g = ib & 3;
                 const __m128i sc = _mm_loadl_epi64((const __m128i *)iq3[ib].scales);
                 const __m128i nib = half == 0 ? _mm_and_si128(sc, _mm_set1_epi8(0x0f))
@@ -4163,6 +4167,9 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
                 const __m256i e = _mm256_set1_epi32((int)extra);
                 const __m256i ul = _mm256_or_si256(_mm256_cvtepu8_epi32(nib),
                     _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(e, half == 0 ? cnt_s0 : cnt_s1), one), 4));
+                const __m256i pg = _mm256_and_si256(
+                    _mm256_sub_epi32(_mm256_setzero_si256(),
+                        _mm256_and_si256(_mm256_srlv_epi32(e, half == 0 ? cnt_p0 : cnt_p1), one)), pgmask);
                 const __m256 dl = _mm256_mul_ps(_mm256_loadu_ps(dh),
                     _mm256_cvtepi32_ps(_mm256_sub_epi32(ul, sixteen)));
                 const __m256i qA = _mm256_loadu_si256((const __m256i *)(iq3[ib].qs + 32 * half));
@@ -4172,18 +4179,21 @@ static void mul_mat_iq3ks_r16_q8_0_x4_avx2_vnni(int n, const void * vx, size_t b
                 const __m256i hB4 = _mm256_slli_epi32(_mm256_srli_epi32(hA, 4), 2);
                 __m256i vA[4], vB[4];
                 for (int p = 0; p < 4; ++p) {
-                    const __m256i iA = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(qA, 2 * p), m3),
-                        _mm256_and_si256(_mm256_slli_epi32(hA4, p), m4h));
-                    const __m256i iB = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(qB, 2 * p), m3),
-                        _mm256_and_si256(_mm256_slli_epi32(hB4, p), m4h));
+                    const __m256i iA = _mm256_or_si256(pg, _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi32(qA, 2 * p), m3),
+                        _mm256_and_si256(_mm256_srli_epi32(hA4, p), m4h)));
+                    const __m256i iB = _mm256_or_si256(pg, _mm256_or_si256(
+                        _mm256_and_si256(_mm256_srli_epi32(qB, 2 * p), m3),
+                        _mm256_and_si256(_mm256_srli_epi32(hB4, p), m4h)));
                     vA[p] = _mm256_shuffle_epi8(values_biased, iA);
                     vB[p] = _mm256_shuffle_epi8(values_biased, iB);
                 }
                 for (int iy = 0; iy < nrc_y; ++iy) {
+                    const block_q8_0_x4 * y4 = (const block_q8_0_x4 *)q8.y[iy] + ib / 4;
                     const int8_t * yqs = y4->qs + 32 * g;
                     const float yd = GGML_FP16_TO_FP32(y4->d[g]);
-                    __m128i ys_lo = _mm_loadu_si128((const __m128i *)yqs + 0);
-                    __m128i ys_hi = _mm_loadu_si128((const __m128i *)yqs + 16);
+                    __m128i ys_lo = _mm_loadu_si128((const __m128i *)yqs);
+                    __m128i ys_hi = _mm_loadu_si128((const __m128i *)(yqs + 16));
                     const __m256i ps = _mm256_add_epi32(
                         _mm256_madd_epi16(_mm256_cvtepi8_epi16(ys_lo), ones16),
                         _mm256_madd_epi16(_mm256_cvtepi8_epi16(ys_hi), ones16));
