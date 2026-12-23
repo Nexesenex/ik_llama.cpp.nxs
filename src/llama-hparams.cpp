@@ -1435,6 +1435,20 @@ void llm_load_hparams(
                         hparams.swa_layers[i] = hparams.recurrent_layer_arr[i] ? 0 : 1;
                     }
                     hparams.n_swa_pattern = 1;
+
+                    // RMA math uses a single head dim for Q/K/V and divides
+                    // heads into KV groups; tensor creation uses
+                    // n_embd_head_k while the graph/state use
+                    // n_embd_head_v, so a mismatch must fail at load.
+                    for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                        if (hparams.is_recurrent(i)) continue;
+                        if (hparams.n_embd_head_k(i) != hparams.n_embd_head_v(i) ||
+                            hparams.n_head_kv(i) == 0 || hparams.n_head(i) % hparams.n_head_kv(i) != 0) {
+                            throw std::runtime_error(format("edgerock: RMA layer %u requires "
+                                "n_embd_head_k == n_embd_head_v and n_head_kv dividing n_head (got head_k/v %u/%u, heads/kv %u/%u)",
+                                i, hparams.n_embd_head_k(i), hparams.n_embd_head_v(i), hparams.n_head(i), hparams.n_head_kv(i)));
+                        }
+                    }
                 }
             } break;
         case LLM_ARCH_SENSENOVA_LOOP:

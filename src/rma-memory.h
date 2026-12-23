@@ -2,6 +2,8 @@
 
 // Rock Memory Anchors (RMA): fixed-capacity host anchor bank per KV group.
 
+#include "ggml.h"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -67,9 +69,13 @@ struct llama_rma_state {
         if (position == 0) {
             reset();
         }
-        if (position != next_position) {
-            throw std::runtime_error("RMA position mismatch");
-        }
+        // step() runs on a ggml compute thread through a C callback, where
+        // an escaping C++ exception is std::terminate with no diagnostics.
+        // A position mismatch is an invariant violation (corrupted state or
+        // a partial seq_cp, see llama_kv_cache_seq_cp), not recoverable:
+        // earlier tokens have already advanced the bank and rollback
+        // cannot undo RMA state. Abort deterministically instead.
+        GGML_ASSERT(position == next_position);
 
         std::fill(out, out + size_t(heads) * dim, 0.0f);
 

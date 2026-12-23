@@ -27,25 +27,33 @@ static void llama_rma_compute(
         op.other.resize(other_size);
     }
 
-    for (int64_t t = 0; t < n_tokens; ++t) {
-        const float * q = reinterpret_cast<const float *>(static_cast<const char *>(query->data)   + t * query->nb[1]);
-        const float * k = reinterpret_cast<const float *>(static_cast<const char *>(kv->data)      + t * kv->nb[1]);
-        const float * c = reinterpret_cast<const float *>(static_cast<const char *>(control->data) + t * control->nb[1]);
-        float       * o = reinterpret_cast<      float *>(static_cast<      char *>(dst->data)     + t * dst->nb[1]);
+    // This callback runs on a ggml compute thread through C frames: no
+    // C++ exception may escape it. step() asserts on invariant violations;
+    // allocation failures while lazily creating per-sequence state are
+    // converted to a defined abort here.
+    try {
+        for (int64_t t = 0; t < n_tokens; ++t) {
+            const float * q = reinterpret_cast<const float *>(static_cast<const char *>(query->data)   + t * query->nb[1]);
+            const float * k = reinterpret_cast<const float *>(static_cast<const char *>(kv->data)      + t * kv->nb[1]);
+            const float * c = reinterpret_cast<const float *>(static_cast<const char *>(control->data) + t * control->nb[1]);
+            float       * o = reinterpret_cast<      float *>(static_cast<      char *>(dst->data)     + t * dst->nb[1]);
 
-        const int32_t position = int32_t(c[op.groups]);
-        const int32_t count    = int32_t(c[op.groups + 1]);
-        GGML_ASSERT(count >= 0 && op.groups + 2 + count <= control->ne[0]);
-        for (int32_t s = 0; s < count; ++s) {
-            const int32_t seq_id = int32_t(c[op.groups + 2 + s]);
-            auto & layers = op.cache->sequences[seq_id];
-            auto it = layers.find(op.layer);
-            if (it == layers.end()) {
-                it = layers.emplace(op.layer, llama_rma_state(
-                        op.groups, op.heads, op.dim, op.capacity, op.chunk)).first;
+            const int32_t position = int32_t(c[op.groups]);
+            const int32_t count    = int32_t(c[op.groups + 1]);
+            GGML_ASSERT(count >= 0 && op.groups + 2 + count <= control->ne[0]);
+            for (int32_t s = 0; s < count; ++s) {
+                const int32_t seq_id = int32_t(c[op.groups + 2 + s]);
+                auto & layers = op.cache->sequences[seq_id];
+                auto it = layers.find(op.layer);
+                if (it == layers.end()) {
+                    it = layers.emplace(op.layer, llama_rma_state(
+                            op.groups, op.heads, op.dim, op.capacity, op.chunk)).first;
+                }
+                it->second.step(s == 0 ? o : op.other.data(), q, k, c, position);
             }
-            it->second.step(s == 0 ? o : op.other.data(), q, k, c, position);
         }
+    } catch (...) {
+        GGML_ABORT("RMA compute failed");
     }
 }
 

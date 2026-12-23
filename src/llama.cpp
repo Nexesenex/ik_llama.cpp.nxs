@@ -14862,6 +14862,17 @@ void llama_kv_cache_seq_cp(struct llama_context * ctx, llama_seq_id seq_id_src, 
         llama_kv_cache_seq_cp_ring(ctx, seq_id_src, seq_id_dst);
         return;
     }
+    if (ctx->kv_self.rma && (p0 > 0 || p1 >= 0)) {
+        // The RMA bank is whole-sequence state (history + next_position);
+        // the internal copy below deep-copies it regardless of [p0, p1),
+        // which would leave the destination with partial KV cells but a
+        // full-history bank whose next_position then mismatches the next
+        // decode position. Refuse partial copies like seq_rm refuses
+        // partial erases, before mutating anything.
+        LLAMA_LOG_ERROR("%s: only a full-range copy is supported with EdgeRock RMA KV "
+                "(got p0 %d, p1 %d)\n", __func__, (int) p0, (int) p1);
+        return;
+    }
     auto & cache = ctx->kv_self;
     if (cache.s_l_direct_seq_cp &&
             llama_kv_qnext_seq_id_in_range(cache, seq_id_src) &&
