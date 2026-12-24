@@ -1311,6 +1311,8 @@ extern "C" {
     // Positive return values does not mean a fatal error, but rather a warning.
     //   0 - success
     //   1 - could not find a KV slot for the batch (try reducing the size of the batch or increase the context)
+    //  -3 - aborted by llama_decode_stop()
+    //  -4 - could not find a KV slot partway through the batch: earlier ubatches of the batch were already processed, so the batch cannot simply be replayed with a smaller size
     // < 0 - error
     LLAMA_API int32_t llama_decode(
             struct llama_context * ctx,

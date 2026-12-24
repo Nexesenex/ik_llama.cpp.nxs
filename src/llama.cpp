@@ -10065,7 +10065,14 @@ static int llama_decode_internal(
 
             if (!llama_kv_cache_find_slot(kv_self, u_batch)) {
                 kv_self.head = kv_head_before;
-                return cur_token == 0 ? 1 : -1;
+                // No KV slot for this ubatch. At cur_token == 0 nothing of
+                // this batch ran yet, so the caller may retry it with a
+                // smaller batch (1). Partway through, earlier ubatches are
+                // already committed and the batch cannot be replayed; use
+                // -4 (documented in llama.h) instead of the generic -1 so
+                // callers can tell a KV-full failure apart from a backend
+                // compute failure.
+                return cur_token == 0 ? 1 : -4;
             }
             kv_head_after_find = kv_self.head;
 

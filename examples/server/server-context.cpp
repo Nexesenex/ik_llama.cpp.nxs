@@ -6700,11 +6700,13 @@ void server_context::p_b_t(int32_t & n_batch) {
         if (ret != 0) {
             if (n_batch == 1 || ret < 0) {
                 int user_cancel = -3;
+                int kv_slot_full_partway = -4;
                 // llama_decode() contract (llama.h): a positive return means
-                // "could not find a KV slot for the batch"; negative returns
-                // other than the user-cancel code below are backend/graph
-                // compute failures (e.g. a CUDA device error), not KV-full.
-                const bool kv_slot_full = ret > 0;
+                // "could not find a KV slot for the batch" and -4 means the
+                // same partway through the batch; other negative returns are
+                // backend/graph compute failures (e.g. a CUDA device error),
+                // not KV-full.
+                const bool kv_slot_full = ret > 0 || ret == kv_slot_full_partway;
                 if (ret == user_cancel) {
                     LLAMA_LOG_INFO("Decode process is canceled by user.\n");
                 }
