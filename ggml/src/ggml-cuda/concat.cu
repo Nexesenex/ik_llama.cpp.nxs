@@ -335,6 +335,25 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int32_t dim = ((int32_t *) dst->op_params)[0];
 
+    // dim-2 concat over several dim-3 slices (e.g. multi-stream KV): per slice the
+    // destination is src0's block followed by src1's, so contiguous inputs are
+    // plain per-slice copies for any element type (previously fell through to the
+    // F32-only paths below and asserted for F16/quantized KV)
+    if (dim == 2 && dst->ne[3] > 1 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst)) {
+        const size_t slice0 = ggml_nbytes(src0)/src0->ne[3];
+        const size_t slice1 = ggml_nbytes(src1)/src1->ne[3];
+        const size_t slice_dst = ggml_nbytes(dst)/dst->ne[3];
+        GGML_ASSERT(slice_dst == slice0 + slice1);
+        for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3) {
+            const char * s0 = (const char *) src0->data + (src0->ne[3] == 1 ? 0 : i3*slice0);
+            const char * s1 = (const char *) src1->data + (src1->ne[3] == 1 ? 0 : i3*slice1);
+            char * d = (char *) dst->data + i3*slice_dst;
+            CUDA_CHECK(cudaMemcpyAsync(d, s0, slice0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d + slice0, s1, slice1, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+
     if (ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
         (dim == 3 || (dim == 2 && dst->ne[3] == 1) || (dim == 1 && dst->ne[2]*dst->ne[3] == 1))) {
         constexpr int k_block_size = 256;
