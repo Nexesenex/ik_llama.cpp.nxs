@@ -565,8 +565,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     void trim() override {
-        // cuMemUnmap does not wait for pending kernels. Synchronize the stream
-        // before unmapping memory that a previous op may still be using.
+        // cuMemUnmap does not wait for pending kernels. Synchronize before
+        // unmapping memory that a previous op may still be using.
         // During capture no kernels execute, but the captured graph may still
         // reference pool memory; leave it mapped and let the capture be
         // discarded on OOM.
@@ -575,8 +575,17 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
                 return;
             }
-            CUDA_CHECK_OOM(cudaStreamSynchronize(stream));
         }
+        // Nothing to unmap: skip the device-wide sync on this OOM-retry path.
+        if (mappings.empty() || pool_size - mappings.back() < pool_used) {
+            return;
+        }
+        // The pool is shared per device (see new_pool_for_device) and kernels
+        // may be queued on streams other than this pool's stream (copy and
+        // MoE fill streams), so synchronize the whole device, not just
+        // `stream`, before unmapping.
+        ggml_cuda_set_device(device);
+        CUDA_CHECK_OOM(cudaDeviceSynchronize());
         // Unmap whole mappings from the tail while they are entirely unused.
         // cuMemUnmap requires whole mappings; partial unmaps fail with INVALID_VALUE.
         while (!mappings.empty() && pool_size - mappings.back() >= pool_used) {
