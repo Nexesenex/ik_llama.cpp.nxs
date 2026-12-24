@@ -22,15 +22,25 @@ static void ggml_cuda_watchdog_thread_proc(ggml_backend_cuda_context * ctx) {
 
         auto start = ggml_time_us();
         const int64_t timeout_us = 16000000;
+        bool timed_out = false;
         while (true) {
             cudaError_t err = cudaEventQuery(wd.event);
-            if (err == cudaSuccess) break;
+            if (err == cudaSuccess) {
+                if (timed_out && wd.hung.exchange(false)) {
+                    // The work did eventually finish (e.g. the GPU was
+                    // contended by another process and simply ran late),
+                    // so the timeout was a false positive: clear the flag
+                    // instead of failing every later compute forever.
+                    GGML_CUDA_LOG_WARN("CUDA watchdog: CUDA%d (Device %d) recovered, work completed after exceeding the 16s timeout\n", ctx->device, ggml_backend_cuda_get_device_ordinal(ctx->device));
+                }
+                break;
+            }
             if (err != cudaErrorNotReady) break;
             auto elapsed = ggml_time_us() - start;
-            if (elapsed > timeout_us) {
-                wd.hung = true;
-                GGML_CUDA_LOG_ERROR("CUDA watchdog: CUDA%d (Device %d) appears hung (kernel did not complete within 16s)\n", ctx->device, ggml_backend_cuda_get_device_ordinal(ctx->device));
-                break;
+            if (!timed_out && elapsed > timeout_us) {
+                timed_out = true;
+                wd.hung.store(true);
+                GGML_CUDA_LOG_ERROR("CUDA watchdog: CUDA%d (Device %d) appears hung (kernel did not complete within 16s); flagging the device until the work completes\n", ctx->device, ggml_backend_cuda_get_device_ordinal(ctx->device));
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
@@ -70,5 +80,20 @@ void ggml_cuda_watchdog_arm(ggml_backend_cuda_context * ctx) {
 }
 
 bool ggml_cuda_watchdog_is_hung(const ggml_backend_cuda_context * ctx) {
-    return ctx->watchdog.hung;
+    return ctx->watchdog.hung.load();
+}
+
+bool ggml_cuda_watchdog_try_recover(ggml_backend_cuda_context * ctx) {
+    auto & wd = ctx->watchdog;
+    if (!wd.hung.load()) {
+        return true;
+    }
+    ggml_cuda_set_device(ctx->device);
+    if (wd.event == nullptr || cudaEventQuery(wd.event) == cudaSuccess) {
+        if (wd.hung.exchange(false)) {
+            GGML_CUDA_LOG_WARN("CUDA watchdog: CUDA%d (Device %d) recovered, work completed after exceeding the 16s timeout\n", ctx->device, ggml_backend_cuda_get_device_ordinal(ctx->device));
+        }
+        return true;
+    }
+    return false;
 }

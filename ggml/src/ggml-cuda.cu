@@ -6768,6 +6768,16 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
     // poller-activity-mem: same decode-solicited trigger but for the mem-clock companion burst.
     ggml_cuda_poller_activity_mem_ping_device(cuda_ctx->device);
     ggml_cuda_set_device(cuda_ctx->device);
+    // Reject compute on a device the watchdog flagged as hung, before any
+    // graph capture is set up below (returning from inside a capture would
+    // leak the open capture and the ggml_cuda_lock count). A device whose
+    // timed-out work has since completed -- e.g. it only ran late because
+    // another process was using the GPU -- is recovered here instead of
+    // failing every later compute for the lifetime of the context.
+    if (!ggml_cuda_watchdog_try_recover(cuda_ctx)) {
+        GGML_CUDA_LOG_ERROR("%s: CUDA%d (Device %d) is marked as hung by watchdog, returning error\n", __func__, cuda_ctx->device, ggml_backend_cuda_get_device_ordinal(cuda_ctx->device));
+        return GGML_STATUS_FAILED;
+    }
     cuda_ctx->f8_readers.clear();
     if (!ggml_cuda_moe_ffn_validate_graph(*cuda_ctx, cgraph)) return GGML_STATUS_FAILED;
     bool split_has_moe_ffn = false;
@@ -6903,11 +6913,6 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
 #endif // USE_CUDA_GRAPH
 
     bool graph_evaluated_or_captured = false;
-
-    if (ggml_cuda_watchdog_is_hung(cuda_ctx)) {
-        GGML_CUDA_LOG_ERROR("%s: CUDA%d (Device %d) is marked as hung by watchdog, returning error\n", __func__, cuda_ctx->device, ggml_backend_cuda_get_device_ordinal(cuda_ctx->device));
-        return GGML_STATUS_FAILED;
-    }
 
     try {
         if (!evaluate_and_capture_cuda_graph(cuda_ctx, cgraph, graph_evaluated_or_captured, use_cuda_graph, cuda_graph_update_required)) {

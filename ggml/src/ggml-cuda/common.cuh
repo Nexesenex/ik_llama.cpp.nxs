@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <atomic>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -1196,7 +1197,7 @@ struct ggml_backend_cuda_context {
         cudaEvent_t event = nullptr;
         bool armed = false;
         bool stop = false;
-        bool hung = false;
+        std::atomic<bool> hung{ false };
     } watchdog;
 
     explicit ggml_backend_cuda_context(int device, const void * model);
