@@ -233,18 +233,30 @@ cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
 #endif // defined(GGML_USE_HIPBLAS)
 
 #if !defined(GGML_USE_HIPBLAS) && !defined(GGML_USE_MUSA)
-    cudaError_t err;
+    // Unified memory is an oversubscription fallback, not a replacement for
+    // device memory: always-managed allocations are RAM-backed, so fitted
+    // split-mode loads (buffers already sized to each device's VRAM) crawl
+    // in RAM and can OOM on commit. Allocate device memory first and only
+    // fall back to managed when that fails (e.g. a forced full offload).
+    // Enabled by -DLLAMA_CUDA_ENABLE_UNIFIED_MEMORY=ON, or at runtime via
+    // the GGML_CUDA_ENABLE_UNIFIED_MEMORY environment variable.
+    bool unified_fallback = false;
 #if defined(GGML_CUDA_ENABLE_UNIFIED_MEMORY)
-    // -DLLAMA_CUDA_ENABLE_UNIFIED_MEMORY=ON: default to cudaMallocManaged so a
-    // full offload does not OOM; the env var still opts in on stock builds.
-    err = cudaMallocManaged(ptr, size);
+    unified_fallback = true;
 #else
-    if (getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr) {
-        err = cudaMallocManaged(ptr, size);
-    } else {
-        err = cudaMalloc(ptr, size);
-    }
+    unified_fallback = getenv("GGML_CUDA_ENABLE_UNIFIED_MEMORY") != nullptr;
 #endif
+    cudaError_t err = cudaMalloc(ptr, size);
+    if (err == cudaErrorMemoryAllocation && unified_fallback) {
+        cudaGetLastError(); // clear the failed cudaMalloc before retrying
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            GGML_CUDA_LOG_WARN("%s: device %d: cudaMalloc of %.2f MiB failed, falling back to managed memory (oversubscription)\n",
+                               __func__, device, size / 1024.0 / 1024.0);
+        }
+        err = cudaMallocManaged(ptr, size);
+    }
     return err;
 #else
     cudaError_t err = cudaMalloc(ptr, size);
