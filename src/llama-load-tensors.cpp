@@ -7021,6 +7021,7 @@ bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool i
 
     const bool same_qk_scale = ggml_get_input_scale(wq) == ggml_get_input_scale(wk);
     const bool same_qv_scale = ggml_get_input_scale(wq) == ggml_get_input_scale(wv);
+    const bool same_kv_scale = ggml_get_input_scale(wk) == ggml_get_input_scale(wv);
     bool fused_qkv = false;
     if (ml.merge_qkv && same_qk_scale && same_qv_scale && wq->type == wk->type && wq->type == wv->type && wq->type != GGML_TYPE_IQ4_NT && wq->type != GGML_TYPE_IQ3_NT &&
         (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
@@ -7104,11 +7105,15 @@ bool create_tensors_helper::merge_qkv(const LLM_TN & tn, int i, int bias, bool i
         }
     }
 
-    if (!fused_qkv && ml.merge_qkv && wk->type == wv->type && (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
+    if (!fused_qkv && ml.merge_qkv && same_kv_scale && wk->type == wv->type && wk->type != GGML_TYPE_IQ4_NT && wk->type != GGML_TYPE_IQ3_NT &&
+        (ignore_attn_scale || hparams.f_attention_scale == 0.0f)) {
         GGML_ASSERT(wq->ne[0] == n_embd && wq->ne[1] == n_head * n_embd_head_k);
         GGML_ASSERT(wk->ne[0] == n_embd && wk->ne[1] == n_embd_gqa);
         GGML_ASSERT(wv->ne[0] == n_embd && wv->ne[1] == n_embd_gqa);
         layer.wkv = ggml_new_tensor_2d(ctx_split, wk->type, n_embd, n_embd_gqa * 2);
+        if (wk->type == GGML_TYPE_NVFP4_KS || wk->type == GGML_TYPE_F8_E4M3_KS || wk->type == GGML_TYPE_F8_E4M3_B128) {
+            ggml_set_input_scale(layer.wkv, ggml_get_input_scale(wk));
+        }
         snprintf(layer.wkv->name, GGML_MAX_NAME, "blk.%d.attn_kv.weight", i);
         layer.wq = create_tensor(ctx_split, tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * n_head});
         layer.wk = ml.create_tensor_as_view(ctx_split, layer.wkv, wk_name.c_str(), { wk->ne[0], wk->ne[1] }, 0);
