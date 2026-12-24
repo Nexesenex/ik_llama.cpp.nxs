@@ -4479,12 +4479,15 @@ bool server_context::slots_idle(){
             LOG_VERBOSE("all slots are idle", {});
             if (ctx) {
                 const int32_t old_n_batch = llama_n_batch(ctx);
-                if (llama_try_restore_batch(ctx) && llama_n_batch(ctx) > old_n_batch) {
-                    // The server batch was sized from the (possibly reduced)
-                    // n_batch at startup; grow it with the restored n_batch
-                    // so restores cannot push submissions past its capacity.
-                    llama_batch_free(batch);
-                    batch = llama_batch_init(std::max(llama_n_batch(ctx), params_base.n_parallel), 0, 1);
+                if (llama_try_restore_batch(ctx)) {
+                    const int32_t new_n_batch = llama_n_batch(ctx);
+                    if (new_n_batch > old_n_batch) {
+                        // The server batch was sized from the (possibly reduced)
+                        // n_batch at startup; grow it with the restored n_batch
+                        // so restores cannot push submissions past its capacity.
+                        llama_batch_free(batch);
+                        batch = llama_batch_init(std::max(new_n_batch, params_base.n_parallel), 0, 1);
+                    }
                 }
             }
             if (system_prompt.empty() && clean_kv_cache) {
