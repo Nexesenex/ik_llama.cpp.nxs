@@ -13208,7 +13208,44 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
         return -1;
     }
     const int32_t n_vocab = (int32_t) model->hparams.n_vocab;
-    if (ids == nullptr || n_ids <= 0 || n_ids > n_vocab) {
+
+    // release the active subset; clear_split_registration also drops the split
+    // bookkeeping, which a freshly built subset must keep when swapped in below
+    auto free_previous_subset = [&] (bool clear_split_registration) {
+        if (model->buf_output_subset != nullptr) {
+            ggml_backend_buffer_free(model->buf_output_subset);
+            model->buf_output_subset = nullptr;
+        }
+        if (model->ctx_output_subset != nullptr) {
+            ggml_free(model->ctx_output_subset);
+            model->ctx_output_subset = nullptr;
+        }
+        if (model->buf_output_subset_ids != nullptr) {
+            ggml_backend_buffer_free(model->buf_output_subset_ids);
+            model->buf_output_subset_ids = nullptr;
+        }
+        if (model->ctx_output_subset_ids != nullptr) {
+            ggml_free(model->ctx_output_subset_ids);
+            model->ctx_output_subset_ids = nullptr;
+        }
+        if (model->ctx_output_subset_splits != nullptr) {
+            ggml_free(model->ctx_output_subset_splits);
+            model->ctx_output_subset_splits = nullptr;
+        }
+        model->output_subset     = nullptr;
+        model->output_subset_ids = nullptr;
+        if (clear_split_registration) {
+            model->split_output_subset.tensor_splits.clear();
+            model->split_output_subset.ggml = {};
+        }
+    };
+
+    if (ids == nullptr || n_ids <= 0) {
+        // documented disable semantics (llama.h): clear any active subset
+        free_previous_subset(true);
+        return 0;
+    }
+    if (n_ids > n_vocab) {
         return -1;
     }
     for (int32_t i = 0; i < n_ids; ++i) {
@@ -13217,31 +13254,9 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
         }
     }
 
-    // free any previous subset
-    if (model->buf_output_subset != nullptr) {
-        ggml_backend_buffer_free(model->buf_output_subset);
-        model->buf_output_subset = nullptr;
-    }
-    if (model->ctx_output_subset != nullptr) {
-        ggml_free(model->ctx_output_subset);
-        model->ctx_output_subset = nullptr;
-    }
-    if (model->buf_output_subset_ids != nullptr) {
-        ggml_backend_buffer_free(model->buf_output_subset_ids);
-        model->buf_output_subset_ids = nullptr;
-    }
-    if (model->ctx_output_subset_ids != nullptr) {
-        ggml_free(model->ctx_output_subset_ids);
-        model->ctx_output_subset_ids = nullptr;
-    }
-    if (model->ctx_output_subset_splits != nullptr) {
-        ggml_free(model->ctx_output_subset_splits);
-        model->ctx_output_subset_splits = nullptr;
-    }
-    model->output_subset     = nullptr;
-    model->output_subset_ids = nullptr;
-    model->split_output_subset.tensor_splits.clear();
-    model->split_output_subset.ggml = {};
+    // the previous subset is freed only once the new one has been built
+    // successfully (at the assignment below), so a failed re-extraction
+    // leaves the active subset intact instead of dropping it
 
     // gather the allowlisted rows into a host buffer, in the order of `ids`. with a split output
     // tensor (-sot) the rows live in the per-device split tensors (contiguous ranges in device order)
@@ -13406,6 +13421,7 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
             int64_t nchunk = n_ids / granularity;
             int64_t chunks_left = nchunk;
             int last_active = -1;
+            int first_active = -1;
             std::vector<int64_t> rows(n_device, 0);
             {
                 int used = 0;
@@ -13418,6 +13434,9 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
                         break;
                     }
                     ++used;
+                    if (first_active < 0) {
+                        first_active = id;
+                    }
                     int64_t c = (int64_t) ((double) osplit->ne[1] * nchunk / (double) total_rows);
                     if (c > chunks_left) {
                         c = chunks_left;
@@ -13430,8 +13449,12 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
                 }
             }
             if (chunks_left > 0) {
-                GGML_ASSERT(last_active >= 0);
-                rows[last_active] += chunks_left * granularity;
+                // every device floored to 0 chunks (nchunk smaller than the number
+                // of used devices): give the remainder to the first used device
+                // instead of indexing rows[-1]
+                const int target = last_active >= 0 ? last_active : first_active;
+                GGML_ASSERT(target >= 0);
+                rows[target] += chunks_left * granularity;
             }
             int n_active = 0;
             for (int id = 0; id < n_device; ++id) {
@@ -13477,6 +13500,11 @@ int32_t llama_model_set_output_subset(struct llama_model * model, const int32_t 
         }
         ggml_backend_tensor_set(subset, data.data(), 0, data.size());
     }
+
+    // the new subset is fully built: release the previous one now (keeping the
+    // split registration when the new subset is split, which already points
+    // at the new split tensors; clearing it when it is not)
+    free_previous_subset(!use_split);
 
     model->ctx_output_subset     = ctx_sub;
     model->buf_output_subset     = buf_sub;
