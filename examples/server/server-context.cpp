@@ -6700,14 +6700,26 @@ void server_context::p_b_t(int32_t & n_batch) {
         if (ret != 0) {
             if (n_batch == 1 || ret < 0) {
                 int user_cancel = -3;
+                // llama_decode() contract (llama.h): a positive return means
+                // "could not find a KV slot for the batch"; negative returns
+                // other than the user-cancel code below are backend/graph
+                // compute failures (e.g. a CUDA device error), not KV-full.
+                const bool kv_slot_full = ret > 0;
                 if (ret == user_cancel) {
                     LLAMA_LOG_INFO("Decode process is canceled by user.\n");
                 }
-                else {
+                else if (kv_slot_full) {
                     // if you get here, it means the KV cache is full - try increasing it via the context size
                     LOG_ERROR("failed to decode the batch: KV cache is full - try increasing it via the context size", {
                         {"i",   i},
-                        {"n_batch",  ret},
+                        {"n_batch",  n_batch},
+                        {"ret",   ret},
+                        });
+                }
+                else {
+                    LOG_ERROR("failed to decode the batch: backend error - see the preceding backend error in the log", {
+                        {"i",   i},
+                        {"n_batch",  n_batch},
                         {"ret",   ret},
                         });
                 }
@@ -6715,11 +6727,22 @@ void server_context::p_b_t(int32_t & n_batch) {
                 for (auto& slot : slots) {
                     slot.state = SLOT_STATE_PROCESSING;
                     slot.command = SLOT_COMMAND_NONE;
-                    if (ret == user_cancel) {
+                    if (ret == user_cancel || !kv_slot_full) {
+                        // The failed ubatch was rolled back inside
+                        // llama_decode(), so the KV cells up to the max
+                        // sequence position are still valid: keep that
+                        // prefix cached instead of wiping the slot, so a
+                        // retry of the same prompt only reprocesses the
+                        // tail. (A backend failure must not be reported
+                        // as a KV-size problem either - see send_error
+                        // below.)
                         llama_pos cur_pos = llama_kv_cache_seq_pos_max(slot.ctx, slot.id);
                         slot.n_past = slot.cache_tokens.size_up_to_pos(cur_pos + 1);
                         slot.cache_tokens.keep_first(slot.n_past);
                         slot.release();
+                        if (ret != user_cancel) {
+                            send_error(slot, "failed to decode the batch (internal error, ret = " + std::to_string(ret) + "); see server log for the preceding backend error");
+                        }
                     }
                     else {
                         // The failed ubatch was rolled back, but earlier ubatches of
