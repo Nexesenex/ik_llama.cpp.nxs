@@ -736,6 +736,133 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
     return result;
 }
 
+// The attention graph builder requires, per device, either all of
+// wq/wk/wv/wo/kl/vl shards present or none (assert in llama-build-context).
+// The KQ group (wq/wk/kl) and VO group (wv/wo/vl) are apportioned by
+// independent create_split calls, and cumulative-byte targeting can
+// legitimately give an ahead-of-target device zero chunks in one group but
+// not the other. Intersect the active sets and redistribute the freed
+// chunks within each group over the surviving devices (largest remainder
+// by share), preserving row totals exactly.
+static void harmonize_attention_splits(std::vector<int> & split_kq, int granularity_kq, int nr_kq,
+                                       std::vector<int> & split_vo, int granularity_vo, int nr_vo,
+                                       const std::vector<float> & splits) {
+    const int n_dev = (int) splits.size();
+    if (n_dev <= 1 || (int) split_kq.size() != n_dev || (int) split_vo.size() != n_dev) {
+        return;
+    }
+
+    std::vector<double> share(n_dev);
+    {
+        float last_split = 0.0f;
+        double share_sum = 0.0;
+        for (int i = 0; i < n_dev; ++i) {
+            share[i] = double(splits[i] - last_split);
+            share_sum += share[i];
+            last_split = splits[i];
+        }
+        if (share_sum > 0.0) {
+            for (auto & p : share) p /= share_sum;
+        }
+    }
+
+    std::vector<int> active(n_dev, 0);
+    int n_active = 0;
+    for (int i = 0; i < n_dev; ++i) {
+        if (split_kq[i] > 0 && split_vo[i] > 0) {
+            active[i] = 1;
+            ++n_active;
+        }
+    }
+    if (n_active == n_dev) {
+        return; // already coherent
+    }
+    if (n_active == 0) {
+        // disjoint groups: keep the single device holding the largest
+        // combined fraction of both tensors (attention then runs whole
+        // on that device for this layer)
+        int best = 0;
+        double best_score = -1.0;
+        for (int i = 0; i < n_dev; ++i) {
+            const double score = (nr_kq > 0 ? double(split_kq[i]) / nr_kq : 0.0) +
+                                 (nr_vo > 0 ? double(split_vo[i]) / nr_vo : 0.0);
+            if (score > best_score) {
+                best_score = score;
+                best = i;
+            }
+        }
+        active[best] = 1;
+        n_active = 1;
+    }
+
+    double active_share_sum = 0.0;
+    for (int i = 0; i < n_dev; ++i) {
+        if (active[i]) active_share_sum += share[i];
+    }
+
+    const auto redistribute = [&](std::vector<int> & split, int granularity, int nr) {
+        if (granularity <= 0 || nr <= 0) {
+            return;
+        }
+        const int nchunk = std::max(1, nr / std::max(1, granularity));
+        const int rem = nr - nchunk * granularity;
+        std::vector<int> chunks(n_dev, 0);
+        int freed = 0;
+        for (int i = 0; i < n_dev; ++i) {
+            chunks[i] = split[i] / granularity;
+            if (!active[i]) {
+                freed += chunks[i];
+                chunks[i] = 0;
+            }
+        }
+        if (freed > 0 && active_share_sum > 0.0) {
+            std::vector<double> ideal(n_dev, 0.0);
+            std::vector<int> order;
+            for (int i = 0; i < n_dev; ++i) {
+                if (!active[i]) continue;
+                ideal[i] = double(freed) * share[i] / active_share_sum;
+                chunks[i] += int(std::floor(ideal[i]));
+                order.push_back(i);
+            }
+            int given = 0;
+            for (int i = 0; i < n_dev; ++i) {
+                if (active[i]) given += int(std::floor(ideal[i]));
+            }
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                const double fa = ideal[a] - std::floor(ideal[a]);
+                const double fb = ideal[b] - std::floor(ideal[b]);
+                if (fa != fb) return fa > fb;
+                if (share[a] != share[b]) return share[a] > share[b];
+                return a < b;
+            });
+            for (int k = 0; given < freed && k < (int) order.size(); ++k, ++given) {
+                chunks[order[k]] += 1;
+            }
+        } else if (freed > 0) {
+            // no positive active share: give every freed chunk to the first active device
+            for (int i = 0; i < n_dev; ++i) {
+                if (active[i]) {
+                    chunks[i] += freed;
+                    break;
+                }
+            }
+        }
+        int best = -1;
+        for (int i = 0; i < n_dev; ++i) {
+            if (active[i] && (best < 0 || share[i] > share[best])) best = i;
+        }
+        for (int i = 0; i < n_dev; ++i) {
+            split[i] = active[i] ? chunks[i] * granularity : 0;
+        }
+        if (best >= 0) {
+            split[best] += rem;
+        }
+    };
+
+    redistribute(split_kq, granularity_kq, nr_kq);
+    redistribute(split_vo, granularity_vo, nr_vo);
+}
+
 ggml_context * create_tensors_helper::get_context_for_tensor(ggml_context * ctx, const std::string & name) {
     if (model.split_output_tensor) {
         if (name == "output.weight" || name == "output_extra.weight") {
@@ -8297,6 +8424,8 @@ bool create_tensors_helper::create_tensors() {
                 model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
                 auto split_kq = create_split(layer.wq->ne[1], granularity_kq, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.wq), model.split_vram_reserve_factor,
                 model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
+                harmonize_attention_splits(split_kq, granularity_kq, layer.wq->ne[1],
+                                           split_vo, granularity_vo, layer.wo->ne[0], cur_splits);
                 LLAMA_LOG_DEBUG("  split_vo:"); for ([[maybe_unused]] auto s : split_vo) LLAMA_LOG_DEBUG(" %d", s);
                 LLAMA_LOG_DEBUG("\n");
                 LLAMA_LOG_DEBUG("  split_kq:"); for ([[maybe_unused]] auto s : split_kq) LLAMA_LOG_DEBUG(" %d", s);
