@@ -168,8 +168,14 @@ if (GGML_LTO)
     # clang-cl is detected as MSVC by CMake, which applies /O2 (Release) and
     # keeps frame pointers. Override with Clang-native flags for better codegen
     # on hand-tuned AVX-VNNI kernels (last flag wins: placed after defaults).
+    # Frame-pointer omission uses the MSVC-style /Oy spelling: the GCC-style
+    # -fomit-frame-pointer is rejected by clang-cl (and by nvcc's host cl,
+    # once per CUDA TU). /Oy must not be passed bare to nvcc though: like
+    # /GL below, nvcc mistakes slash-style options for a second input file
+    # ("A single input file is required..."), so CUDA compiles get it via
+    # -Xcompiler=/Oy (forwarded to the host compiler) instead.
     if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        add_compile_options(-O3 -fomit-frame-pointer)
+        add_compile_options(-O3 $<$<COMPILE_LANGUAGE:C,CXX>:/Oy> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Oy>)
     endif()
     if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         # clang-cl + lld-link: MSVC-style LTCG via explicit /GL (compile) +
@@ -191,15 +197,16 @@ if (GGML_LTO)
         # for a second input file and dies with "nvcc fatal: A single input
         # file is required for a non-link phase when an outputfile is
         # specified" (every ggml-cuda TU fails identically). Scope /GL to
-        # C/CXX compiles and /LTCG to non-CUDA links; the dash-style -O3
-        # -fomit-frame-pointer above are fine (known to nvcc / forwarded).
+        # C/CXX compiles and /LTCG to non-CUDA links; -O3 above is known to
+        # nvcc, and /Oy likewise reaches clang-cl / the host compiler only
+        # through the language-scoped forms above (never bare on nvcc lines).
         add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/GL>)
         add_link_options($<$<NOT:$<LINK_LANGUAGE:CUDA>>:/LTCG>)
         # The ggml lib predates this point: stamp it explicitly (targets added
         # later inherit both directory defaults above).
         if (TARGET ggml)
             if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-                target_compile_options(ggml PRIVATE -O3 -fomit-frame-pointer)
+                target_compile_options(ggml PRIVATE -O3 $<$<COMPILE_LANGUAGE:C,CXX>:/Oy> $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Oy>)
             endif()
             target_compile_options(ggml PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/GL>)
             target_link_options(ggml PRIVATE $<$<NOT:$<LINK_LANGUAGE:CUDA>>:/LTCG>)
