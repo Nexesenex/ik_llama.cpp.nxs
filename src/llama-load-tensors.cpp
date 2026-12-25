@@ -579,6 +579,13 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
     // granularity). Keep one chunk then: the remainder below gives it the whole tensor,
     // and the VRAM ceiling math must not divide by zero.
     int nchunk = std::max(1, nr / std::max(1, granularity));
+    // -svrf alone must also enable the ceiling/factor path: previously the
+    // gate only looked at the other three factors, so setting only
+    // --split-vram-reserve-factor silently did nothing. With neutral
+    // factors the p adjustments below are exact identities, leaving just
+    // the ceiling enforcement active.
+    const bool apply_factors = split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f ||
+            std::any_of(split_vram_reserve_factor.begin(), split_vram_reserve_factor.end(), [](float x) { return x != 0.0f; });
     std::vector<int> result(splits.size());
     float last_split = 0;
     int sum = 0;
@@ -587,14 +594,14 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
         float p = splits[i] - last_split;
         float p0 = p;
         p += (p - 1.f*mem_used[i]/tot_memory_used);
-        if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+        if (apply_factors) {
             float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
             float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
             p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
         }
         result[i] = roundf(p*nchunk);
         if (result[i] < 0) result[i] = 0;
-        if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+        if (apply_factors) {
             float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
             size_t ceiling = (size_t)(vram_total[i] * cf);
             size_t chunk_size = tensor_nbytes > 0 ? tensor_nbytes / nchunk : tot_memory_used / nchunk;
@@ -613,7 +620,7 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
         int ibest = -1;
         for (int i = 0; i < (int)splits.size(); ++i) {
             if (result[i] > 0) {
-                if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+                if (apply_factors) {
                     float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
                     if (mem_used[i] >= vram_total[i] * cf) {
                         last_split = splits[i];  // keep delta shares consistent for the next GPU
@@ -622,7 +629,7 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
                 }
                 float p = splits[i] - last_split;
                 p += (p - 1.f*mem_used[i]/tot_memory_used);
-                if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+                if (apply_factors) {
                     float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
                     float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
                     p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
@@ -647,13 +654,13 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
         int ibest_any = -1;
         for (int i = 0; i < (int)splits.size(); ++i) {
             bool at_ceiling = false;
-            if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+            if (apply_factors) {
                 float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
                 at_ceiling = mem_used[i] >= vram_total[i] * cf;
             }
             float p = splits[i] - last_split;
             p += (p - 1.f*mem_used[i]/tot_memory_used);
-            if (split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f) {
+            if (apply_factors) {
                 float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
                 float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
                 p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
