@@ -736,6 +736,65 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
     return result;
 }
 
+// Stateless share apportionment in chunk units: same result on every call
+// with the same splits. Used for attention Q/K/V/O, where a fixed
+// per-device head geometry every layer matters more than cumulative byte
+// exactness: the byte-targeted create_split can assign zero chunks to a
+// device ahead of target for one tensor of a layer and nonzero for its
+// mates (the graph builder forbids that mix, see harmonize below), and
+// would vary head counts layer to layer, unbalancing the per-layer
+// barrier. The price is at most one chunk of systematic deviation per
+// tensor from the cumulative share target. Ceiling/factor steering does
+// not apply here (attention tensors are small next to the FFN splits that
+// dominate the totals, which keep the byte-targeted path).
+static std::vector<int> create_split_fixed(int nr, int granularity, const std::vector<float> & splits) {
+    const int n_dev = (int) splits.size();
+    if (granularity < 0) {
+        return std::vector<int>(n_dev, nr);
+    }
+    const int nchunk = std::max(1, nr / std::max(1, granularity));
+
+    std::vector<double> share(n_dev);
+    {
+        float last_split = 0.0f;
+        double share_sum = 0.0;
+        for (int i = 0; i < n_dev; ++i) {
+            share[i] = double(splits[i] - last_split);
+            share_sum += share[i];
+            last_split = splits[i];
+        }
+        if (share_sum > 0.0) {
+            for (auto & p : share) p /= share_sum;
+        }
+    }
+
+    std::vector<int> result(n_dev, 0);
+    std::vector<int> order(n_dev);
+    for (int i = 0; i < n_dev; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const double fa = share[a] * nchunk - std::floor(share[a] * nchunk);
+        const double fb = share[b] * nchunk - std::floor(share[b] * nchunk);
+        if (fa != fb) return fa > fb;
+        if (share[a] != share[b]) return share[a] > share[b];
+        return a < b;
+    });
+    int assigned = 0;
+    for (int i = 0; i < n_dev; ++i) {
+        result[i] = int(std::floor(share[i] * nchunk));
+        assigned += result[i];
+    }
+    for (int k = 0; assigned < nchunk && k < n_dev; ++k, ++assigned) {
+        result[order[k]] += 1;
+    }
+    for (auto & r : result) r *= granularity;
+    int best = 0;
+    for (int i = 1; i < n_dev; ++i) {
+        if (share[i] > share[best]) best = i;
+    }
+    result[best] += nr - nchunk * granularity;
+    return result;
+}
+
 // The attention graph builder requires, per device, either all of
 // wq/wk/wv/wo/kl/vl shards present or none (assert in llama-build-context).
 // The KQ group (wq/wk/kl) and VO group (wv/wo/vl) are apportioned by
@@ -8420,10 +8479,8 @@ bool create_tensors_helper::create_tensors() {
                         }
                     }
                 }
-                auto split_vo = create_split(layer.wo->ne[0], granularity_vo, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.wo), model.split_vram_reserve_factor,
-                model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
-                auto split_kq = create_split(layer.wq->ne[1], granularity_kq, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.wq), model.split_vram_reserve_factor,
-                model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
+                auto split_vo = create_split_fixed(layer.wo->ne[0], granularity_vo, cur_splits);
+                auto split_kq = create_split_fixed(layer.wq->ne[1], granularity_kq, cur_splits);
                 harmonize_attention_splits(split_kq, granularity_kq, layer.wq->ne[1],
                                            split_vo, granularity_vo, layer.wo->ne[0], cur_splits);
                 LLAMA_LOG_DEBUG("  split_vo:"); for ([[maybe_unused]] auto s : split_vo) LLAMA_LOG_DEBUG(" %d", s);
