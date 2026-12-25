@@ -578,6 +578,8 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     void trim() override {
+        static const bool pool_debug = getenv("GGML_CUDA_POOL_DEBUG") != nullptr;
+        const size_t pool_size_before = pool_size;
         // cuMemUnmap does not wait for pending kernels. Synchronize before
         // unmapping memory that a previous op may still be using.
         // During capture no kernels execute, but the captured graph may still
@@ -586,11 +588,17 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         if (stream != nullptr) {
             cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(stream, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+                if (pool_debug) {
+                    GGML_CUDA_LOG_WARN("%s: device %d: capturing, leaving pool_size=%zu mappings=%zu used=%zu mapped\n", __func__, device, pool_size, mappings.size(), pool_used);
+                }
                 return;
             }
         }
         // Nothing to unmap: skip the device-wide sync on this OOM-retry path.
         if (mappings.empty() || pool_size - mappings.back() < pool_used) {
+            if (pool_debug) {
+                GGML_CUDA_LOG_WARN("%s: device %d: nothing to trim (pool_size=%zu used=%zu mappings=%zu)\n", __func__, device, pool_size, pool_used, mappings.size());
+            }
             return;
         }
         // The pool is shared per device (see new_pool_for_device) and kernels
@@ -606,6 +614,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             CU_CHECK_OOM(cuMemUnmap(pool_addr + pool_size - sz, sz));
             pool_size -= sz;
             mappings.pop_back();
+        }
+        if (pool_debug) {
+            GGML_CUDA_LOG_WARN("%s: device %d: pool_size %.2f -> %.2f MiB (used=%.2f MiB, mappings=%zu)\n", __func__, device,
+                    pool_size_before / 1024.0 / 1024.0, pool_size / 1024.0 / 1024.0, pool_used / 1024.0 / 1024.0, mappings.size());
         }
     }
 
@@ -675,6 +687,15 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
                 access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                 CUresult res_access = cuMemSetAccess(pool_addr + pool_size, reserve_size, &access, 1);
                 if (res_access != CUDA_SUCCESS) {
+                    static const bool pool_debug = getenv("GGML_CUDA_POOL_DEBUG") != nullptr;
+                    if (pool_debug) {
+                        size_t free_vram = 0, total_vram = 0;
+                        const bool have_info = cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess;
+                        GGML_CUDA_LOG_WARN("%s: device %d: cuMemSetAccess failed (res=%d) reserve=%.2f MiB pool_size=%.2f MiB used=%.2f MiB mappings=%zu free_vram=%.2f MiB total_vram=%.2f MiB%s\n",
+                                __func__, device, (int) res_access, reserve_size / 1024.0 / 1024.0,
+                                pool_size / 1024.0 / 1024.0, pool_used / 1024.0 / 1024.0, mappings.size(),
+                                free_vram / 1024.0 / 1024.0, total_vram / 1024.0 / 1024.0, have_info ? "" : " (MemGetInfo failed)");
+                    }
                     cuMemUnmap(pool_addr + pool_size, reserve_size);
                     if (res_access == CUDA_ERROR_OUT_OF_MEMORY) {
                         throw std::runtime_error("CUDA out of memory in ggml_cuda_pool_vmm::alloc (cuMemSetAccess)");
@@ -7877,8 +7898,13 @@ extern "C" GGML_API GGML_CALL void ggml_backend_cuda_trim_pools(ggml_backend_t b
 #ifdef USE_CUDA_GRAPH
     // Retained graphs reference pool addresses: destroy them first so the
     // pool trim below cannot unmap memory a later replay would touch.
+    const size_t n_graphs = cuda_ctx->cuda_graphs.size();
     cuda_ctx->cuda_graphs.clear();
     cuda_ctx->cur_graph = nullptr;
+    static const bool pool_debug = getenv("GGML_CUDA_POOL_DEBUG") != nullptr;
+    if (pool_debug) {
+        GGML_CUDA_LOG_WARN("%s: backend %s: dropped %zu retained CUDA graphs, trimming pools\n", __func__, cuda_ctx->name.c_str(), n_graphs);
+    }
 #endif
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         if (cuda_ctx->pools[i]) {
