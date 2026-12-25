@@ -32,6 +32,12 @@ GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int 
 // split tensor buffer that splits matrices by rows across multiple devices
 GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(const float * tensor_split);
 
+// Same, with an explicit list-index -> CUDA ordinal mapping (devices[i] is the
+// ordinal holding split i, e.g. from a permuted/subset --device list). The
+// buffer type is a singleton: the first device list seen wins. Passing no
+// mapping (or calling ggml_backend_cuda_split_buffer_type) keeps the identity.
+GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type_ex(const float * tensor_split, const int * devices, int n_devices);
+
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_API GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type(void);
 

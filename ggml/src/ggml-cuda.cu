@@ -1490,7 +1490,19 @@ GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 
 struct ggml_backend_cuda_split_buffer_type_context {
     //std::array<float, GGML_CUDA_MAX_DEVICES> tensor_split;
+    // list index (into model.splits / ggml_split_tensor_t::splits) -> CUDA ordinal.
+    // Identity when the --device list is not permuted/subset (the common case);
+    // without this, shards were always placed on raw ordinals 0..n-1 regardless
+    // of the requested device list, silently violating the -ts assignment.
+    int devices[GGML_CUDA_MAX_DEVICES] = {};
+    int n_devices = 0;
 };
+
+// Map a split list index to the CUDA ordinal its shard actually lives on.
+static int ggml_backend_cuda_split_ordinal(ggml_backend_buffer_type_t buft, int i) {
+    auto * ctx = buft ? (ggml_backend_cuda_split_buffer_type_context *) buft->context : nullptr;
+    return (ctx && i >= 0 && i < ctx->n_devices) ? ctx->devices[i] : i;
+}
 
 struct ggml_backend_cuda_split_buffer_context {
     ~ggml_backend_cuda_split_buffer_context() {
@@ -1555,9 +1567,10 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_init_tensor([[maybe_unused]
             auto row_size = ggml_row_size(split->type, ne0);
             padded_size += padded_row_size - row_size;
         }
-        ggml_cuda_set_device(i);
+        const int ord = ggml_backend_cuda_split_ordinal(buffer->buft, i);
+        ggml_cuda_set_device(ord);
         char * buf;
-        CUDA_CHECK_OOM(ggml_cuda_device_malloc((void**)&buf, padded_size, i));
+        CUDA_CHECK_OOM(ggml_cuda_device_malloc((void**)&buf, padded_size, ord));
         if (padded_size > size) {
             CUDA_CHECK_OOM(cudaMemset(buf + size, 0, padded_size - size));
         }
@@ -1567,8 +1580,8 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_init_tensor([[maybe_unused]
         //       i, (long)ne0, ggml_type_name(split->type), size, padded_size, (void*)buf);
         //fflush(stdout);
         split->data = buf;
-        auto ctx = new ggml_backend_cuda_buffer_context(i, buf);
-        auto buft = ggml_backend_cuda_buffer_type(i);
+        auto ctx = new ggml_backend_cuda_buffer_context(ord, buf);
+        auto buft = ggml_backend_cuda_buffer_type(ord);
         split->buffer = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, padded_size);
         ggml_backend_buffer_set_usage(split->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     }
@@ -1600,7 +1613,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                         if (r.empty()) continue;
                         GGML_ASSERT(r.size() == 2);
                         auto split = extra->splits[is];
-                        ggml_cuda_set_device(is);
+                        ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, is));
                         int ir = pos_g != std::string::npos ? 0 : 1;
                         auto p = r[ir];
                         size_t offset = 0;
@@ -1634,7 +1647,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                         if (r.empty()) continue;
                         GGML_ASSERT(r.size() == 2);
                         auto split = extra->splits[is];
-                        ggml_cuda_set_device(is);
+                        ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, is));
                         int ir = pos_g != std::string::npos ? 0 : 1;
                         auto p = r[ir];
                         size_t offset = 0;
@@ -1712,7 +1725,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
             GGML_ASSERT(split->type == tensor->type);
             GGML_ASSERT(ggml_are_same_shape(tensor, split));
             GGML_ASSERT(ggml_nbytes(split) == nbytes);
-            ggml_cuda_set_device(i);
+            ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
             CUDA_CHECK_OOM(cudaMemcpyAsync(split->data, data, nbytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
         }
     }
@@ -1759,7 +1772,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                         }
                     }
                 }
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 CUDA_CHECK_OOM(cudaMemcpyAsync(split->data, host_buffer.data(), nrows*srs, cudaMemcpyHostToDevice, cudaStreamPerThread));
                 c0 += Ks;
             }
@@ -1791,7 +1804,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                         dst += size;
                     }
                 }
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 CUDA_CHECK_OOM(cudaMemcpyAsync(split->data, host_buffer.data(), nrows*split_row_size, cudaMemcpyHostToDevice, cudaStreamPerThread));
             }
         } else {
@@ -1800,7 +1813,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                 auto split = extra->splits[i];
                 if (!split) continue;
                 GGML_ASSERT(split->ne[1]%n_interleave == 0);
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 GGML_ASSERT(split->type == tensor->type);
                 GGML_ASSERT((int)ggml_nrows(split) == nrows);
                 GGML_ASSERT(ne % bs == 0);
@@ -1838,7 +1851,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
             for (int i = 0; i < extra->n_device; ++i) {
                 auto split = extra->splits[i];
                 if (!split) continue;
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 auto size = ggml_nbytes(split);
                 if (host_buffer.size() < size) host_buffer.resize(size);
                 for (int64_t i02 = 0; i02 < split->ne[2]; ++i02) {
@@ -1874,7 +1887,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                         continue;
                     }
                     GGML_ASSERT(!ranges[i].empty());
-                    ggml_cuda_set_device(i);
+                    ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                     auto dst = (char *)split->data;
                     for (auto & p : ranges[i]) {
                         GGML_ASSERT(p.first  >= 0 && p.first < tensor->ne[1]);
@@ -1891,7 +1904,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
                     auto split = extra->splits[i];
                     if (!split) continue;
                     GGML_ASSERT(split->ne[1]%n_interleave == 0);
-                    ggml_cuda_set_device(i);
+                    ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                     auto size = ggml_nbytes(split);
                     const char * buf_host = (const char *)data + cur_offset;
                     CUDA_CHECK_OOM(cudaMemcpyAsync(split->data, buf_host, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1905,7 +1918,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
         for (int i = 0; i < extra->n_device; ++i) {
             auto split = extra->splits[i];
             if (!split) continue;
-            ggml_cuda_set_device(i);
+            ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
             auto size = ggml_nbytes(split);
             const char * buf_host = (const char *)data + cur_offset;
             CUDA_CHECK_OOM(cudaMemcpyAsync(split->data, buf_host, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1919,6 +1932,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
 
     for (int i = 0; i < extra->n_device; ++i) {
         if (!extra->splits[i]) continue;
+        ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
         CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
     }
 
@@ -1974,7 +1988,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_get_tensor([[maybe_unused]]
             auto split = extra->splits[i];
             if (!split) continue;
             GGML_ASSERT(split->type == tensor->type);
-            ggml_cuda_set_device(i);
+            ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
             CUDA_CHECK_OOM(cudaMemcpyAsync(data, split->data, ggml_nbytes(tensor),
                                        cudaMemcpyDeviceToHost, cudaStreamPerThread));
             CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1997,7 +2011,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_get_tensor([[maybe_unused]]
             const size_t split_row_size = ggml_row_size(split->type, split->ne[0]);
             const size_t dev_bytes      = (size_t)ggml_nrows(split) * split_row_size;
             if (host_buffer.size() < dev_bytes) host_buffer.resize(dev_bytes);
-            ggml_cuda_set_device(i);
+            ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
             CUDA_CHECK_OOM(cudaMemcpyAsync(host_buffer.data(), split->data, dev_bytes,
                                        cudaMemcpyDeviceToHost, cudaStreamPerThread));
             CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2023,7 +2037,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_get_tensor([[maybe_unused]]
                 if (!split) continue;
                 const size_t dev_bytes = ggml_nbytes(split);
                 if (host_buffer.size() < dev_bytes) host_buffer.resize(dev_bytes);
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 CUDA_CHECK_OOM(cudaMemcpyAsync(host_buffer.data(), split->data, dev_bytes,
                                            cudaMemcpyDeviceToHost, cudaStreamPerThread));
                 CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
@@ -2039,7 +2053,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_get_tensor([[maybe_unused]]
             for (int i = 0; i < extra->n_device; ++i) {
                 auto split = extra->splits[i];
                 if (!split) continue;
-                ggml_cuda_set_device(i);
+                ggml_cuda_set_device(ggml_backend_cuda_split_ordinal(buffer->buft, i));
                 const size_t dev_bytes = ggml_nbytes(split);
                 CUDA_CHECK_OOM(cudaMemcpyAsync((char *)data + cur_offset, split->data, dev_bytes,
                                            cudaMemcpyDeviceToHost, cudaStreamPerThread));
@@ -2139,12 +2153,24 @@ static ggml_backend_buffer_type_i ggml_backend_cuda_split_buffer_type_interface 
     /* .is_host          = */ ggml_backend_cuda_split_buffer_type_is_host,
 };
 
-GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(const float * /*tensor_split*/) {
+GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type_ex(const float * /*tensor_split*/, const int * devices, int n_devices) {
     static ggml_backend_buffer_type buft {
         /* .iface   = */ ggml_backend_cuda_split_buffer_type_interface,
         /* .context = */ new ggml_backend_cuda_split_buffer_type_context{}, //{tensor_split_arr},
     };
+    // The buft is a singleton (as before): keep the first device list seen.
+    auto * ctx = (ggml_backend_cuda_split_buffer_type_context *) buft.context;
+    if (ctx->n_devices == 0 && devices != nullptr && n_devices > 0) {
+        ctx->n_devices = std::min(n_devices, GGML_CUDA_MAX_DEVICES);
+        for (int i = 0; i < ctx->n_devices; ++i) {
+            ctx->devices[i] = devices[i];
+        }
+    }
     return &buft;
+}
+
+GGML_CALL ggml_backend_buffer_type_t ggml_backend_cuda_split_buffer_type(const float * tensor_split) {
+    return ggml_backend_cuda_split_buffer_type_ex(tensor_split, nullptr, 0);
 }
 
 // host buffer type

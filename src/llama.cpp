@@ -629,7 +629,22 @@ static ggml_backend_buffer_type_t llama_default_buffer_type_split(const llama_mo
 
 #ifdef GGML_USE_CUDA
     if (ggml_backend_cuda_get_device_count() > 1) {
-        buft = ggml_backend_cuda_split_buffer_type(model.splits.data());
+        // model.devices values are raw CUDA ordinals (ggml device index ==
+        // ordinal); pass them through so permuted/subset --device lists put
+        // each split share on the GPU the user actually selected.
+        std::vector<int> split_devices;
+        for (int32_t dev : model.devices) {
+            if (dev >= 0 && dev < ggml_backend_cuda_get_device_count()) {
+                split_devices.push_back(dev);
+            }
+        }
+        if ((int) split_devices.size() == (int) model.splits.size()) {
+            buft = ggml_backend_cuda_split_buffer_type_ex(model.splits.data(), split_devices.data(), (int) split_devices.size());
+        } else {
+            // device list does not map 1:1 onto CUDA devices (e.g. RPC mixed in): legacy identity mapping
+            LLAMA_LOG_WARN("%s: device list does not map 1:1 onto CUDA devices, using identity split mapping\n", __func__);
+            buft = ggml_backend_cuda_split_buffer_type(model.splits.data());
+        }
     }
 #endif
 
