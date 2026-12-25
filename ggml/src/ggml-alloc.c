@@ -771,7 +771,12 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
         size_t new_size = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i]);
 
         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
-        if (new_size > cur_size || galloc->buffers[i] == NULL) {
+        // also shrink when the reserved graph needs less than the current buffer:
+        // buffers sized for an earlier larger graph (e.g. the ubatch-384 init
+        // reserve) otherwise stay allocated forever and starve later growth
+        // (observed: pool workspace OOM at every shrink-retry step on a
+        // VRAM-full device, while a fresh process at the smaller ubatch fits)
+        if (new_size != cur_size || galloc->buffers[i] == NULL) {
 #ifndef NDEBUG
             fprintf(stderr, "%s: reallocating %s buffer from size %.02f MiB to %.02f MiB\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), cur_size / 1024.0 / 1024.0, new_size / 1024.0 / 1024.0);
 #endif
