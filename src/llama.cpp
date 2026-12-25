@@ -10288,13 +10288,14 @@ static int llama_decode_internal(
             } catch (...) {
                 // Best effort only: rollback below must still run.
             }
-            // Retry only when no node of this ubatch has run: a CUDA OOM
-            // during graph capture (capture_oom is accumulated across all
-            // splits of the ubatch by the CUDA backend), a scheduler
-            // allocation failure before any compute, or a failure before
-            // compute even started (graph-input preparation). A mid-graph
-            // failure may have updated in-place recurrent/hybrid state
-            // that rollback_kv cannot undo, so it must not be retried.
+            // Retry only when no node of this ubatch has run (CUDA OOM
+            // during graph capture, scheduler allocation failure before
+            // any compute, or a failure before compute even started), or
+            // when the model keeps no in-place state a partial execution
+            // could corrupt (non-recurrent, see may_retry_executed below).
+            // A mid-graph failure on a recurrent/hybrid model may have
+            // updated in-place state that rollback_kv cannot undo, so it
+            // must not be retried.
             bool capture_oom = false;
 #ifdef GGML_USE_CUDA
             capture_oom = ggml_backend_cuda_take_capture_oom();
@@ -10309,7 +10310,16 @@ static int llama_decode_internal(
             }
             const bool is_oom = std::string(e.what()).find("out of memory") != std::string::npos;
             const bool alloc_failed = std::string(e.what()).find("graph allocation failed") != std::string::npos;
-            if (is_oom && !executed && (capture_oom || alloc_failed || !compute_started)) {
+            // Non-recurrent models (no qnext state storage either) keep no
+            // in-place state between splits: a ubatch is a pure function of
+            // its inputs, and rollback_kv + reset_scheduler make a retry
+            // with a smaller ubatch safe even if splits already executed
+            // (e.g. a pool allocation failing on a later split of a PP
+            // ubatch). Recurrent/hybrid models keep the strict rule above.
+            const bool may_retry_executed = !kv_self.recurrent && !llama_kv_has_qnext_state_storage(kv_self);
+            const bool can_retry = is_oom && (may_retry_executed || !executed) &&
+                    (capture_oom || alloc_failed || !compute_started || may_retry_executed);
+            if (can_retry) {
                 if (halve_ubatch()) {
                     rollback_kv();
                     try {
