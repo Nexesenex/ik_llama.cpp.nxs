@@ -8483,6 +8483,10 @@ bool create_tensors_helper::create_tensors() {
                 auto split_kq = create_split_fixed(layer.wq->ne[1], granularity_kq, cur_splits);
                 harmonize_attention_splits(split_kq, granularity_kq, layer.wq->ne[1],
                                            split_vo, granularity_vo, layer.wo->ne[0], cur_splits);
+                if (const char * sd = getenv("GGML_SPLIT_DEBUG"); sd && sd[0] == '1') {
+                    LLAMA_LOG_INFO("SPLITDBG layer %d vo:", il); for (auto s : split_vo) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");
+                    LLAMA_LOG_INFO("SPLITDBG layer %d kq:", il); for (auto s : split_kq) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");
+                }
                 LLAMA_LOG_DEBUG("  split_vo:"); for ([[maybe_unused]] auto s : split_vo) LLAMA_LOG_DEBUG(" %d", s);
                 LLAMA_LOG_DEBUG("\n");
                 LLAMA_LOG_DEBUG("  split_kq:"); for ([[maybe_unused]] auto s : split_kq) LLAMA_LOG_DEBUG(" %d", s);
@@ -8734,6 +8738,9 @@ bool create_tensors_helper::create_tensors() {
                     }
                     ffn_split = create_split(layer.ffn_down_exps->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_exps), model.split_vram_reserve_factor,
                         model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
+                    if (const char * sd = getenv("GGML_SPLIT_DEBUG"); sd && sd[0] == '1') {
+                        LLAMA_LOG_INFO("SPLITDBG layer %d ffn_exps:", il); for (auto s : ffn_split) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");
+                    }
                     LLAMA_LOG_DEBUG("  split_ffn_exps:"); for ([[maybe_unused]] auto s : ffn_split) LLAMA_LOG_DEBUG(" %d", s);
                     LLAMA_LOG_DEBUG("\n");
                     prepare_split_tensors(0, ctx_split, layer.ffn_down_exps, layer.split_ffn_down_exps, ffn_split, mem_used);
