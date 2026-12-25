@@ -37,6 +37,18 @@ if (LLAMA_ALL_WARNINGS)
 endif()
 
 
+# Workaround for a clang 22.1.3 frontend crash (access violation in the
+# eager-instcombine pipeline on llama_decode_internal; reproduced at
+# -O0..-O3, with and without /GL, and on pre-subtask-2 llama.cpp alike.
+# __attribute__((optnone)) does not help because the eager invoker runs
+# regardless, and -instcombine-max-num-phis=0 does not avoid it either).
+# Disable LLVM passes for this TU only under clang >= 22; the hot loops
+# live in the backends, so the cost is host-side orchestration in this TU.
+# Remove when clang is fixed upstream.
+if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "22")
+    set_source_files_properties(llama.cpp PROPERTIES COMPILE_OPTIONS "-Xclang;-disable-llvm-passes")
+endif()
+
 add_library(llama
             ../include/llama.h
             llama.cpp
