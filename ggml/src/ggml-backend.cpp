@@ -21,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <barrier>
+#include <exception>
 #include <thread>
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
@@ -2604,6 +2605,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (!has_cpu_work) {
+        std::vector<std::exception_ptr> errors(sched->n_backends);
         // IK_OPENMP: Standard parallel region without proc_bind
         // proc_bind(close) tested and showed worse performance on Intel 265K
         #pragma omp parallel num_threads(sched->n_backends)
@@ -2611,6 +2613,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
             int last_reduce = first_reduce;
             int ith = omp_get_thread_num();
+            bool failed = false;
 
             struct ggml_backend_sched_split * splits = sched->splits;
 
@@ -2634,24 +2637,37 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 if (split->n_inputs > 0) {
                     int copy_thread = last_reduce >= 0 ? last_reduce : 0;
-                    if (ith == copy_thread) {
-                        ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                    if (ith == copy_thread && !failed) {
+                        try {
+                            ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                        } catch (...) {
+                            failed = true;
+                            errors[ith] = std::current_exception();
+                            sched->statuses[ith] = GGML_STATUS_FAILED;
+                        }
                     }
                     #pragma omp barrier
                 }
 
-                if (ith == split_backend_id) {
+                if (ith == split_backend_id && !failed) {
+                    try {
+                        sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
 
-                    sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
-
-                    if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
-                        sched->needs_sync[split_backend_id] = true;
-                    } else {
-                        for (int j = 0; j < split->n_inputs; ++j) {
-                            if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
-                                sched->needs_sync[split_backend_id] = true;
+                        if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
+                            sched->needs_sync[split_backend_id] = true;
+                        } else {
+                            for (int j = 0; j < split->n_inputs; ++j) {
+                                if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
+                                    sched->needs_sync[split_backend_id] = true;
+                                }
                             }
                         }
+                    } catch (...) {
+                        // Capture instead of terminating the OpenMP region;
+                        // barriers below stay balanced and we rethrow after it.
+                        failed = true;
+                        errors[ith] = std::current_exception();
+                        sched->statuses[ith] = GGML_STATUS_FAILED;
                     }
                 }
 
@@ -2670,11 +2686,22 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // record the event of this copy
-                if (sched->n_copies > 1 && split->n_inputs > 0) {
+                if (sched->n_copies > 1 && split->n_inputs > 0 && !failed) {
                     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
+                        try {
+                            ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
+                        } catch (...) {
+                            failed = true;
+                            errors[ith] = std::current_exception();
+                            sched->statuses[ith] = GGML_STATUS_FAILED;
+                        }
                     }
                 }
+            }
+        }
+        for (auto & e : errors) {
+            if (e) {
+                std::rethrow_exception(e);
             }
         }
         work_done = true;
@@ -2682,14 +2709,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 #endif
         if (!work_done) {
 
+        std::vector<std::exception_ptr> errors(sched->n_backends);
         std::barrier barrier(sched->n_backends);
-        auto compute = [sched, &barrier, first_reduce] (int ith) {
+        auto compute = [sched, &barrier, &errors, first_reduce] (int ith) {
 
             struct ggml_backend_sched_split * splits = sched->splits;
 
             std::vector<int32_t> ids;
             std::vector<uint32_t> unique_ids;
             ggml_tensor * last_ids_tensor = nullptr;
+            bool failed = false;
 
             int last_reduce = first_reduce;
 
@@ -2709,23 +2738,36 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 if (split->n_inputs > 0) {
                     int copy_thread = last_reduce >= 0 ? last_reduce : 0;
-                    if (ith == copy_thread) {
-                        ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                    if (ith == copy_thread && !failed) {
+                        try {
+                            ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                        } catch (...) {
+                            failed = true;
+                            errors[ith] = std::current_exception();
+                            sched->statuses[ith] = GGML_STATUS_FAILED;
+                        }
                     }
                     barrier.arrive_and_wait();
                 }
 
-                if (ith == split_backend_id) {
-
-                    sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
-                    if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
-                        sched->needs_sync[split_backend_id] = true;
-                    } else {
-                        for (int j = 0; j < split->n_inputs; ++j) {
-                            if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
-                                sched->needs_sync[split_backend_id] = true;
+                if (ith == split_backend_id && !failed) {
+                    try {
+                        sched->statuses[ith] = ggml_backend_sched_eval(sched, split_backend, split);
+                        if (split->n_inputs > 0 && !sched->own_cpy[split_backend_id]) {
+                            sched->needs_sync[split_backend_id] = true;
+                        } else {
+                            for (int j = 0; j < split->n_inputs; ++j) {
+                                if (ggml_backend_buffer_is_host(split->inputs[j]->buffer)) {
+                                    sched->needs_sync[split_backend_id] = true;
+                                }
                             }
                         }
+                    } catch (...) {
+                        // Capture instead of terminating the worker thread;
+                        // barriers below stay balanced and we rethrow after join.
+                        failed = true;
+                        errors[ith] = std::current_exception();
+                        sched->statuses[ith] = GGML_STATUS_FAILED;
                     }
                 }
 
@@ -2747,9 +2789,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 //}
 
                 // record the event of this copy
-                if (sched->n_copies > 1 && split->n_inputs > 0) {
+                if (sched->n_copies > 1 && split->n_inputs > 0 && !failed) {
                     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
+                        try {
+                            ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy]);
+                        } catch (...) {
+                            failed = true;
+                            errors[ith] = std::current_exception();
+                            sched->statuses[ith] = GGML_STATUS_FAILED;
+                        }
                     }
                 }
             }
@@ -2758,6 +2806,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int i = 0; i < sched->n_backends; ++i) sched->workers.emplace_back(compute, i);
         for (auto & w : sched->workers) w.join();
         sched->workers.clear();
+        for (auto & e : errors) {
+            if (e) {
+                std::rethrow_exception(e);
+            }
+        }
         }
         for (auto status : sched->statuses) {
             if (status != GGML_STATUS_SUCCESS) return status;
@@ -3121,7 +3174,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     return true;
 }
 
-static void ggml_sched_prepare_graph(ggml_backend_sched_t sched) {
+static bool ggml_sched_prepare_graph(ggml_backend_sched_t sched) {
 
     for (auto & item : sched->own_cpy   ) item = false;
     for (auto & item : sched->needs_sync) item = true;
@@ -3166,6 +3219,11 @@ static void ggml_sched_prepare_graph(ggml_backend_sched_t sched) {
             }
             if (!sched->input_memory_bufs[backend_id]) {
                 sched->input_memory_bufs[backend_id] = ggml_backend_alloc_buffer(sched->backends[backend_id], total_input_size);
+                if (!sched->input_memory_bufs[backend_id]) {
+                    // e.g. CUDA OOM: fail the allocation instead of dereferencing null below
+                    fprintf(stderr, "%s: failed to allocate input buffer (%zu bytes) for backend %d\n", __func__, total_input_size, backend_id);
+                    return false;
+                }
             }
             auto ptr = (char *)ggml_backend_buffer_get_base(sched->input_memory_bufs[backend_id]);
             for (int i = 0; i < int(sched->backend_splits[backend_id].size()); ++i) {
@@ -3198,6 +3256,7 @@ static void ggml_sched_prepare_graph(ggml_backend_sched_t sched) {
             sched->own_cpy[backend_id] = true;
         }
     }
+    return true;
 }
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
@@ -3209,7 +3268,9 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
     }
-    ggml_sched_prepare_graph(sched);
+    if (!ggml_sched_prepare_graph(sched)) {
+        return false;
+    }
 
     sched->next_copy = (sched->cur_copy + 1) % sched->n_copies;
     sched->is_alloc = true;

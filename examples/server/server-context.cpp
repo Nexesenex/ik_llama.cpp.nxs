@@ -2901,9 +2901,17 @@ bool server_context::system_prompt_update() {
                 common_batch_add(batch, system_tokens[i + j], i + j, { 0 }, false);
             }
 
-            if (server_decode(ctx, batch) != 0) {
-                LOG_ERROR("llama_decode() failed", {});
-                return system_prompt_disable("the system prompt could not be encoded");
+            const int32_t ret = server_decode(ctx, batch);
+            if (ret != 0) {
+                LOG_ERROR("llama_decode() failed", {{"ret", ret}});
+                if (ret > 0 || ret == -4) {
+                    // KV-full: the system prompt genuinely does not fit.
+                    return system_prompt_disable("the system prompt could not be encoded");
+                }
+                // Transient backend failure: keep the system prompt queued
+                // (system_need_update stays set) so the next slot update
+                // retries the encode instead of losing it permanently.
+                return false;
             }
         }
 
@@ -6726,10 +6734,16 @@ void server_context::p_b_t(int32_t & n_batch) {
                         });
                 }
 
+                // A backend failure on a recurrent/hybrid model may have
+                // updated in-place recurrent state that rollback_kv cannot
+                // undo, so the cached prefix is not trustworthy: wipe it
+                // like the KV-full path instead of preserving it. The user
+                // cancel (-3) happens between ubatches, so it stays safe.
+                const bool backend_dirty = ret != user_cancel && !kv_slot_full && llama_model_is_recurrent(model);
                 for (auto& slot : slots) {
                     slot.state = SLOT_STATE_PROCESSING;
                     slot.command = SLOT_COMMAND_NONE;
-                    if (ret == user_cancel || !kv_slot_full) {
+                    if (ret == user_cancel || (!kv_slot_full && !backend_dirty)) {
                         // The failed ubatch was rolled back inside
                         // llama_decode(), so the KV cells up to the max
                         // sequence position are still valid: keep that
@@ -6763,7 +6777,11 @@ void server_context::p_b_t(int32_t & n_batch) {
                         slot.token_buffer.clear();
                         slot.release();
                         LLAMA_LOG_INFO("n_past = %d\n", (int)slot.cache_tokens.size());
-                        send_error(slot, "Input prompt is too big compared to KV size. Please try increasing KV size.");
+                        if (backend_dirty) {
+                            send_error(slot, "failed to decode the batch (internal error, ret = " + std::to_string(ret) + "); see server log for the preceding backend error");
+                        } else {
+                            send_error(slot, "Input prompt is too big compared to KV size. Please try increasing KV size.");
+                        }
                     }
                 }
                 break; // break loop of n_batch
