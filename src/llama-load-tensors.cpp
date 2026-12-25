@@ -7468,11 +7468,30 @@ static void adjust_split(std::vector<float> & split, const std::vector<size_t> &
         }
     }
     std::partial_sort(sorted.begin(), sorted.begin() + max_gpu_per_split, sorted.end(), std::greater<std::pair<float,int>>{});
-    for (auto & p : split) p = 0;
-    for (int j = 0; j < max_gpu_per_split; ++j) split[sorted[j].second] = 1;
+    // Keep the selected devices' marginal shares, renormalized over the
+    // selected set, instead of assigning binary equal shares (which threw
+    // away the -ts proportions for every adjusted layer group). Fall back
+    // to equal shares only if the selected marginals sum to zero.
+    {
+        std::vector<char> selected(split.size(), 0);
+        float selected_sum = 0.0f;
+        for (int j = 0; j < max_gpu_per_split; ++j) {
+            selected[sorted[j].second] = 1;
+            selected_sum += split[sorted[j].second];
+        }
+        for (int i = 0; i < int(split.size()); ++i) {
+            if (!selected[i]) {
+                split[i] = 0.0f;
+            } else if (selected_sum > 0.0f) {
+                split[i] /= selected_sum;
+            } else {
+                split[i] = 1.0f / max_gpu_per_split;
+            }
+        }
+    }
     float sum = 0;
     for (auto & p : split) {
-        sum += p/max_gpu_per_split;
+        sum += p;
         p = sum;
     }
 }
@@ -8129,6 +8148,9 @@ bool create_tensors_helper::create_tensors() {
         std::vector<float> gpu_split_count;
         if (model.max_gpu_per_split > 0 && model.max_gpu_per_split < int(model.splits.size())) {
             gpu_split_count.resize(model.splits.size(), 0.0f);
+        } else if (model.max_gpu_per_split > 0 && model.splits.size() > 1) {
+            LLAMA_LOG_WARN("%s: max_gpu_per_split=%d >= device count %d: split adjustment is disabled (-sasf has no effect)\n",
+                    __func__, model.max_gpu_per_split, int(model.splits.size()));
         }
         auto is_gemma4_model = [this] () {
             return model.arch == LLM_ARCH_GEMMA4 || model.arch == LLM_ARCH_GEMMA4_MTP || model.arch == LLM_ARCH_GEMMA4_ASSISTANT;
