@@ -49,7 +49,7 @@ static void ggml_cuda_watchdog_thread_proc(ggml_backend_cuda_context * ctx) {
 
 void ggml_cuda_watchdog_init(ggml_backend_cuda_context * ctx) {
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaEventCreate(&ctx->watchdog.event));
+    CUDA_CHECK_OOM(cudaEventCreate(&ctx->watchdog.event));
     ctx->watchdog.thread = std::thread(ggml_cuda_watchdog_thread_proc, ctx);
 }
 
@@ -64,14 +64,14 @@ void ggml_cuda_watchdog_cleanup(ggml_backend_cuda_context * ctx) {
         ctx->watchdog.thread.join();
     }
     if (ctx->watchdog.event) {
-        CUDA_CHECK(cudaEventDestroy(ctx->watchdog.event));
+        if (cudaEventDestroy(ctx->watchdog.event) != cudaSuccess) { (void) cudaGetLastError(); }
     }
 }
 
 void ggml_cuda_watchdog_arm(ggml_backend_cuda_context * ctx) {
     // Arm the watchdog: record event on the compute stream. The watchdog thread
     // polls this event and detects hangs.
-    CUDA_CHECK(cudaEventRecord(ctx->watchdog.event, ctx->stream()));
+    CUDA_CHECK_OOM(cudaEventRecord(ctx->watchdog.event, ctx->stream()));
     {
         std::lock_guard<std::mutex> lk(ctx->watchdog.mtx);
         ctx->watchdog.armed = true;

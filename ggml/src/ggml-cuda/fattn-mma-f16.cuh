@@ -1846,12 +1846,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
                 if (raised[dev][i].nbytes >= nbytes_shared_total) {
                     return;
                 }
-                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+                CUDA_CHECK_OOM(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
                 raised[dev][i].nbytes = nbytes_shared_total;
                 return;
             }
         }
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
+        CUDA_CHECK_OOM(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared_total));
         if (raised_count[dev] < 4) {
             raised[dev][raised_count[dev]].kernel = kernel;
             raised[dev][raised_count[dev]].nbytes = nbytes_shared_total;

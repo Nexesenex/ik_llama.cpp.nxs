@@ -372,7 +372,7 @@ void ggml_cuda_batch_mmvq_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     // With the ADD_ID fusion dst aliases the ADD_ID output (the fusion requires next->data ==
     // dst->data), so this single memset also clears the fused destination that add-id.cu would
     // have zero-filled on its own.
-    CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+    CUDA_CHECK_OOM(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
     get_mmvq_launcher(w->type)(args, stream);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }

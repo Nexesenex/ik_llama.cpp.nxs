@@ -319,6 +319,6 @@ bool ggml_cuda_op_sk_moe_merge(ggml_backend_cuda_context & ctx, ggml_tensor * ad
             (char *) mmadd->data, mmadd->nb[1],
             sh ? (const char *) sh->data : nullptr, sh ? sh->nb[1] : 0,
             add2 ? (char *) add2->data : nullptr, add2 ? add2->nb[1] : 0);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     return true;
 }

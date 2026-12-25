@@ -548,10 +548,19 @@ static void ggml_cuda_poller_warmup_mem_launch() {
         const int cuda_id = i;
         cudaSetDevice(cuda_id);
         if (ggml_cuda_poller_compute_streams[i] == nullptr) {
-            cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking);
+            if (cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+                // Optional ampere-class feature must never abort decode.
+                (void) cudaGetLastError();
+                ggml_cuda_poller_skip[w - 1] = true;
+                continue;
+            }
         }
         if (ggml_cuda_poller_mem[i] == nullptr) {
-            CUDA_CHECK(cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)));
+            if (cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ggml_cuda_poller_skip[w - 1] = true;
+                continue;
+            }
         }
         int n_nsm = std::max(ggml_cuda_info().devices[i].nsm, 1);
         const int n_bursts = ggml_cuda_poller_warmup_mem[w - 1] > 0 ? ggml_cuda_poller_warmup_mem[w - 1] : GGML_CUDA_POLLER_MEM_BURSTS_DEFAULT;
@@ -730,10 +739,19 @@ static void ggml_cuda_poller_activity_mem_ping_w(int w) {
             const int cuda_id = i;
             cudaSetDevice(cuda_id);
             if (ggml_cuda_poller_compute_streams[i] == nullptr) {
-                cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking);
+                if (cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+                    // Optional feature must never abort decode.
+                    (void) cudaGetLastError();
+                    ggml_cuda_poller_skip[w] = true;
+                    return;
+                }
             }
             if (ggml_cuda_poller_mem[i] == nullptr) {
-                CUDA_CHECK(cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)));
+                if (cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ggml_cuda_poller_skip[w] = true;
+                    return;
+                }
             }
             int n_nsm = std::max(info.devices[i].nsm, 1);
             int n_bursts = ggml_cuda_poller_activity_mem[w] > 0 ? ggml_cuda_poller_activity_mem[w] : GGML_CUDA_POLLER_ACTIVITY_MEM_BURSTS_DEFAULT;
@@ -975,7 +993,11 @@ static bool ggml_cuda_poller_ping_launch_w(int w, bool do_fma, bool do_mma, bool
             const bool mem_off = do_mem && ggml_cuda_poller_ping_mem_amplitude_override[w] && ggml_cuda_poller_ping_mem_amplitude[w] == 0;
             if (ggml_cuda_poller_compute_streams[i] == nullptr) {
                 cudaSetDevice(cuda_id);
-                cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking);
+                if (cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+                    // Optional feature must never abort decode;
+                    // fall through with launches on the legacy stream.
+                    (void) cudaGetLastError();
+                }
             }
             int n_nsm = std::max(info.devices[i].nsm, 1);
             const int n_fma = (do_fma && !fma_off)
@@ -984,7 +1006,7 @@ static bool ggml_cuda_poller_ping_launch_w(int w, bool do_fma, bool do_mma, bool
             const int n_mma = (do_mma && !mma_off)
                 ? ggml_cuda_scale_fma_prompt(ggml_cuda_poller_ping_mma_amplitude[w] > 0 ? ggml_cuda_poller_ping_mma_amplitude[w] : GGML_CUDA_POLLER_PING_MMA_AMPLITUDE_DEFAULT, w)
                 : 0;
-            const int n_bursts = (do_mem && !mem_off)
+            int n_bursts = (do_mem && !mem_off)
                 ? (ggml_cuda_poller_ping_mem_amplitude[w] > 0 ? ggml_cuda_poller_ping_mem_amplitude[w] : GGML_CUDA_POLLER_MEM_BURSTS_DEFAULT)
                 : 0;
             // Prompt in the last brackets or heat penalty zeroed every enabled half:
@@ -992,7 +1014,11 @@ static bool ggml_cuda_poller_ping_launch_w(int w, bool do_fma, bool do_mma, bool
             if (n_fma <= 0 && n_mma <= 0 && n_bursts <= 0) return false;
             cudaSetDevice(cuda_id);
             if (n_bursts > 0 && ggml_cuda_poller_mem[i] == nullptr) {
-                CUDA_CHECK(cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)));
+                if (cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)) != cudaSuccess) {
+                    // Optional ampere-class feature must never abort decode.
+                    (void) cudaGetLastError();
+                    n_bursts = 0;
+                }
             }
             // Each ping half launches its own kernel on the same stream: the FMA chain
             // (k_poller_warmup_fma) for --poller-ping-fma, the tensor-core HMMA chain
@@ -1588,10 +1614,18 @@ GGML_CALL void ggml_backend_cuda_set_poller_activity_mem(const int * bursts, int
             std::lock_guard<std::mutex> lk(ggml_cuda_poller_launch_mtx);
             cudaSetDevice(i);
             if (ggml_cuda_poller_compute_streams[i] == nullptr) {
-                cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking);
+                if (cudaStreamCreateWithFlags(&ggml_cuda_poller_compute_streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ggml_cuda_poller_skip[w] = true;
+                    continue;
+                }
             }
             if (ggml_cuda_poller_mem[i] == nullptr) {
-                CUDA_CHECK(cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)));
+                if (cudaMalloc(&ggml_cuda_poller_mem[i], (size_t) GGML_CUDA_POLLER_MEM_SLOTS * sizeof(int4)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ggml_cuda_poller_skip[w] = true;
+                    continue;
+                }
             }
         }
         GGML_CUDA_LOG_INFO("ggml_backend_cuda_set_poller_activity_mem: enabling decode-solicited mem probe on WDDM GPUs:");

@@ -732,13 +732,13 @@ size_t ggml_cuda_quantize_imatrix_generic(const float * src, void * dst, int64_t
     cudaError_t err = cudaMalloc(&q_dev, n_per_row*sizeof(float));
     if (err != cudaSuccess) {
         fprintf(stderr, "%s: %s: cudaMalloc(q_dev): %s\n", __func__, name, cudaGetErrorString(err));
-        return 0;
+        (void) cudaGetLastError(); return 0;
     }
     err = cudaMalloc(&s_dev, nsigma*sizeof(float));
     if (err != cudaSuccess) {
         fprintf(stderr, "%s: %s: cudaMalloc(s_dev): %s\n", __func__, name, cudaGetErrorString(err));
         cudaFree(q_dev);
-        return 0;
+        (void) cudaGetLastError(); return 0;
     }
 
     err = cudaMemcpy(q_dev, imatrix, n_per_row*sizeof(float), cudaMemcpyHostToDevice);
@@ -746,14 +746,14 @@ size_t ggml_cuda_quantize_imatrix_generic(const float * src, void * dst, int64_t
         fprintf(stderr, "%s: %s: cudaMemcpy imatrix H2D: %s\n", __func__, name, cudaGetErrorString(err));
         cudaFree(q_dev);
         cudaFree(s_dev);
-        return 0;
+        (void) cudaGetLastError(); return 0;
     }
     err = cudaMemcpy(s_dev, sigma2.data(), nsigma*sizeof(float), cudaMemcpyHostToDevice);
     if (err != cudaSuccess) {
         fprintf(stderr, "%s: %s: cudaMemcpy sigma2 H2D: %s\n", __func__, name, cudaGetErrorString(err));
         cudaFree(q_dev);
         cudaFree(s_dev);
-        return 0;
+        (void) cudaGetLastError(); return 0;
     }
 
     auto launch = [&](float * dx, uint8_t * dy, int64_t base, int64_t nblocks, cudaStream_t st) {

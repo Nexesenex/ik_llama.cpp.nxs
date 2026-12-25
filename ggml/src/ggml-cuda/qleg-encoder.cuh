@@ -465,12 +465,12 @@ static size_t quantize_exec_chunked(const float * src, void * dst, int64_t nbloc
         uint8_t * ys = nullptr;
         if ((err = cudaMalloc(&xs, chunk_x*sizeof(float))) != cudaSuccess) {
             fprintf(stderr, "%s: %s: cudaMalloc(x_dev): %s\n", __func__, name, cudaGetErrorString(err));
-            return 0;
+            (void) cudaGetLastError(); return 0;
         }
         if ((err = cudaMalloc(&ys, chunk_y)) != cudaSuccess) {
             fprintf(stderr, "%s: %s: cudaMalloc(y_dev): %s\n", __func__, name, cudaGetErrorString(err));
             cudaFree(xs);
-            return 0;
+            (void) cudaGetLastError(); return 0;
         }
         for (int64_t base = 0; base < nblocks_total; base += chunk_blocks) {
             const int64_t nblocks = std::min(chunk_blocks, nblocks_total - base);

@@ -196,6 +196,10 @@ void ggml_cuda_cpy_dest_ptrs_copy(ggml_cuda_graph * cuda_graph, char ** host_des
         CUDA_CHECK_OOM(cudaStreamSynchronize(stream));
         if (cuda_graph->dest_ptrs_d != nullptr) {
             CUDA_CHECK(cudaFree(cuda_graph->dest_ptrs_d));
+            // Clear before reallocating: if the _OOM malloc below throws,
+            // a retry must not skip allocation and copy into freed memory.
+            cuda_graph->dest_ptrs_d = nullptr;
+            cuda_graph->dest_ptrs_size = 0;
         }
         CUDA_CHECK_OOM(cudaMalloc(&cuda_graph->dest_ptrs_d, host_dest_ptrs_size*sizeof(char *)));
         cuda_graph->dest_ptrs_size = host_dest_ptrs_size;

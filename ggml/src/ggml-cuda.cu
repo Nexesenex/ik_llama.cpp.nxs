@@ -569,9 +569,10 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     ~ggml_cuda_pool_vmm() {
+        // Destructors must not abort (may run during OOM unwinding); ignore.
         if (pool_addr != 0) {
-            CU_CHECK(cuMemUnmap(pool_addr, pool_size));
-            CU_CHECK(cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE));
+            (void) cuMemUnmap(pool_addr, pool_size);
+            (void) cuMemAddressFree(pool_addr, CUDA_POOL_VMM_MAX_SIZE);
         }
         mappings.clear();
     }
@@ -602,7 +603,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         // cuMemUnmap requires whole mappings; partial unmaps fail with INVALID_VALUE.
         while (!mappings.empty() && pool_size - mappings.back() >= pool_used) {
             const size_t sz = mappings.back();
-            CU_CHECK(cuMemUnmap(pool_addr + pool_size - sz, sz));
+            CU_CHECK_OOM(cuMemUnmap(pool_addr + pool_size - sz, sz));
             pool_size -= sz;
             mappings.pop_back();
         }
@@ -645,7 +646,13 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
             if (res == CUDA_SUCCESS && size > avail) {
                 // reserve virtual address space (if not already reserved)
                 if (pool_addr == 0) {
-                    CU_CHECK_OOM(cuMemAddressReserve(&pool_addr, CUDA_POOL_VMM_MAX_SIZE, 0, 0, 0));
+                    CUresult res_reserve = cuMemAddressReserve(&pool_addr, CUDA_POOL_VMM_MAX_SIZE, 0, 0, 0);
+                    if (res_reserve == CUDA_ERROR_OUT_OF_MEMORY) {
+                        // Do not leak the physical allocation on the throw path.
+                        cuMemRelease(handle);
+                        throw std::runtime_error("CUDA out of memory in ggml_cuda_pool_vmm::alloc (cuMemAddressReserve)");
+                    }
+                    CU_CHECK(res_reserve);
                 }
 
                 // map at the end of the pool
@@ -797,7 +804,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     if (copy_buffer != nullptr) {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(copy_buffer));
+        if (cudaFree(copy_buffer) != cudaSuccess) {
+            cudaGetLastError();
+        }
         copy_buffer = nullptr;
         copy_size = 0;
     }
@@ -1102,6 +1111,7 @@ GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffe
     CUDA_CHECK_OOM(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK_OOM(cudaStreamSynchronize(cudaStreamPerThread));
 }
+
 
 GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
         ggml_tensor ** inputs, ggml_tensor ** input_copies, const ggml_tensor * node0, bool has_lru_cache) {
@@ -1526,7 +1536,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_init_tensor([[maybe_unused]
         }
         ggml_cuda_set_device(i);
         char * buf;
-        CUDA_CHECK(ggml_cuda_device_malloc((void**)&buf, padded_size, i));
+        CUDA_CHECK_OOM(ggml_cuda_device_malloc((void**)&buf, padded_size, i));
         if (padded_size > size) {
             CUDA_CHECK_OOM(cudaMemset(buf + size, 0, padded_size - size));
         }
@@ -2955,7 +2965,7 @@ void ggml_cuda_op_mul_mat(
                                 const size_t pitch = ne11*sizeof(block_q8_1_mmq);
                                 const size_t width = src1_ncols*sizeof(block_q8_1_mmq);
                                 const size_t height = src1_padded_col_size/(4*QK8_1);
-                                CUDA_CHECK(ggml_cuda_Memcpy2DPeerAsync(src1_ddq_i, id, pitch, src1_ddq_i_source, ctx.device, pitch, width, height, stream));
+                                CUDA_CHECK_OOM(ggml_cuda_Memcpy2DPeerAsync(src1_ddq_i, id, pitch, src1_ddq_i_source, ctx.device, pitch, width, height, stream));
                             } else {
                                 CUDA_CHECK_OOM(cudaMemcpyPeerAsync(
                                     src1_ddq_i, id, src1_ddq_i_source, ctx.device, src1_ncols*src1_padded_col_size*q8_1_ts/q8_1_bs, stream));
@@ -2972,7 +2982,7 @@ void ggml_cuda_op_mul_mat(
                     }
                 } else if (src1_on_device && !src1_is_contiguous) {
                     if (!quantization_done) {
-                        CUDA_CHECK(ggml_cuda_cpy_tensor_2d(
+                        CUDA_CHECK_OOM(ggml_cuda_cpy_tensor_2d(
                                     src1_ddf_i, src1, i03, i02, src1_col_0, src1_col_0+src1_ncols, stream));
                     }
                 } else {
@@ -2985,7 +2995,7 @@ void ggml_cuda_op_mul_mat(
                 }
 
                 if (src1_col_0 == 0 && !src0_is_contiguous && i02 % i02_divisor == 0) {
-                    CUDA_CHECK(ggml_cuda_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[id].row_low, dev[id].row_high, stream));
+                    CUDA_CHECK_OOM(ggml_cuda_cpy_tensor_2d(src0_dd_i, src0, i03, i02/i02_divisor, dev[id].row_low, dev[id].row_high, stream));
                 }
 
                 // do the computation
@@ -3903,7 +3913,7 @@ static void ggml_cuda_mul_mat_id_thin(ggml_backend_cuda_context & ctx, ggml_tens
         case GGML_TYPE_F16:  row_warp ? launch(k_mul_mat_id_thin<half, true>)        : launch(k_mul_mat_id_thin<half, false>);        break;
         default:             row_warp ? launch(k_mul_mat_id_thin<nv_bfloat16, true>) : launch(k_mul_mat_id_thin<nv_bfloat16, false>); break;
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }
 
 static bool ggml_cuda_can_batch_mmvq_id(const ggml_tensor * dst, int device) {
@@ -4270,7 +4280,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     local_src1.data = src1_quantized.alloc(src_1_ddq_size*Ny);
     quantize_row_q8_1_cuda((const float *)src1->data, (void *)src1_quantized.get(), src1->ne[0], 1, Ny, src1_padded_col_size,
             src0->type, stream);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
     auto local_ids = *ids;
     for (int iy = 0; iy < Ny; ++iy) {
@@ -4278,12 +4288,12 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
         ggml_cuda_op_mul_mat_vec_q_id(ctx, src0, &local_src1, &local_ids, &local_dst, nullptr,
             (const char *)src0->data, nullptr, src1_quantized.get() + iy*src_1_ddq_size, (float *)((char *)dst->data + iy*dst->nb[2]),
             0, src0->ne[1], 1, src1_padded_col_size, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     //// TODO: fuse this into ggml_cuda_op_mul_mat_vec_q_id
     //ggml_cuda_op_softcap_relu(ctx, relu);
-    //CUDA_CHECK(cudaGetLastError());
+    //CUDA_CHECK_OOM(cudaGetLastError());
 
     const int64_t dst_padded_col_size = GGML_PAD(relu->ne[0], MATRIX_ROW_PADDING);
     GGML_ASSERT(relu->ne[0] % QK8_1 == 0);
@@ -4295,7 +4305,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
     auto scales = (const float *)softcap->op_params;
     quantize_row_q8_1_relu_softcap_cuda((const float *)dst->data, (void *)dst_quantized.get(), relu->ne[0], 1, n_ids*Ny,
                 dst_padded_col_size, down->src[0]->type, stream, scales[0], scales[1]);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 
     auto local_next = *down;
     local_next.ne[2] = local_next.ne[1];
@@ -4314,7 +4324,7 @@ static int nemochonk_fused_up_down(ggml_backend_cuda_context & ctx, ggml_tensor 
         ggml_cuda_op_mul_mat_vec_q_id(ctx, &local_src0, &local_src1, &local_ids, &local_next, nullptr,
             (const char *)down->src[0]->data, nullptr, dst_quantized.get() + iy*dst_ddq_size, (float *)((char *)down->data + iy*down->nb[2]),
             0, down->src[0]->ne[1], 1, dst_padded_col_size, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     return i+3;
@@ -4493,10 +4503,10 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                 graph->nodes[i+2]->src[2] == ids) {
                 // Dropped experts (SER) are skipped by the fused kernel, so their rows in the ADD_ID dst
                 // would stay uninitialized; zero them so they contribute 0 after the weight multiply.
-                CUDA_CHECK(cudaMemsetAsync((float *)graph->nodes[i+2]->data, 0, sizeof(float)*ggml_nelements(graph->nodes[i+2]), stream));
+                CUDA_CHECK_OOM(cudaMemsetAsync((float *)graph->nodes[i+2]->data, 0, sizeof(float)*ggml_nelements(graph->nodes[i+2]), stream));
             } else {
                 // Same for the (non-ADD_ID) down matmul output in next->data.
-                CUDA_CHECK(cudaMemsetAsync((float *)next->data, 0, sizeof(float)*ggml_nelements(next), stream));
+                CUDA_CHECK_OOM(cudaMemsetAsync((float *)next->data, 0, sizeof(float)*ggml_nelements(next), stream));
             }
 
             for (int iy = 0; iy < Ny; ++iy) {
@@ -4608,8 +4618,8 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
         if (!fuse_down_quant) {
             // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in the
             // contiguous dst are not written by the mmq kernels; zero them so they contribute 0.
-            CUDA_CHECK(cudaMemsetAsync(dst_up_contiguous.get(),   0, sizeof(float)*ggml_nelements(dst), stream));
-            CUDA_CHECK(cudaMemsetAsync(dst_gate_contiguous.get(), 0, sizeof(float)*ggml_nelements(dst), stream));
+            CUDA_CHECK_OOM(cudaMemsetAsync(dst_up_contiguous.get(),   0, sizeof(float)*ggml_nelements(dst), stream));
+            CUDA_CHECK_OOM(cudaMemsetAsync(dst_gate_contiguous.get(), 0, sizeof(float)*ggml_nelements(dst), stream));
         }
 
         dst_row.data = dst_up_contiguous.get();
@@ -4654,7 +4664,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
                     down_ids_src1, down_quantized.get(), next->src[0]->type, limit,
                     dst->ne[0], dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), dst->nb[3]/sizeof(float),
                     ne10_down_padded, ne11_flat_down, 1, 1, stream);
-            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK_OOM(cudaGetLastError());
 
             if (!ggml_cuda_zero_mmq_id_dropped_rows(next, ids, next->src[0]->ne[2], stream)) {
                 CUDA_CHECK_OOM(cudaMemsetAsync((char *)next->data, 0, ggml_nbytes(next), stream));
@@ -4685,7 +4695,7 @@ static int ggml_cuda_moe_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_ten
             ggml_cuda_pool_alloc<char> dst_gate_contiguous(ctx.pool(), sizeof(float)*ggml_nelements(dst));
             // Dropped experts (SER) are excluded from the compacted ids_dst, so their rows in the
             // contiguous dst are not written by the mmq kernels; zero them so they contribute 0.
-            CUDA_CHECK(cudaMemsetAsync(dst_up_gate_contiguous.get(), 0, 2*sizeof(float)*ggml_nelements(dst), stream));
+            CUDA_CHECK_OOM(cudaMemsetAsync(dst_up_gate_contiguous.get(), 0, 2*sizeof(float)*ggml_nelements(dst), stream));
             dst_row.ne[0] *= 2;
             dst_row.nb[1] *= 2;
             dst_row.nb[2] *= 2;
@@ -6131,13 +6141,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
         GGML_CUDA_LOG_ERROR("%s: %s failed\n", __func__, ggml_op_desc(dst));
-        CUDA_CHECK(err);
+        CUDA_CHECK_OOM(err);
     }
 
 #if IK_PRINT_TIMING
     if (auto err = cudaStreamSynchronize(ctx.stream()); err != cudaSuccess) {
         GGML_CUDA_LOG_ERROR("%s: %s failed\n", __func__, ggml_op_desc(dst));
-        CUDA_CHECK(err);
+        CUDA_CHECK_OOM(err);
     }
     int64_t tim2 = ggml_time_us();
     printf("%s(%s): %d us\n", ggml_op_name(dst->op), dst->name, (int)(tim2 - tim1));
@@ -6946,6 +6956,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             if (captured != nullptr) {
                 cudaGraphDestroy(captured);
             }
+            (void) cudaGetLastError(); // cleanup must not leave a sticky error for the retry path
 #ifdef USE_CUDA_GRAPH
             if (graph != nullptr) {
                 graph->disable_due_to_failed_graph_capture = true;
@@ -6967,6 +6978,7 @@ GGML_CALL static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t
             if (captured != nullptr) {
                 cudaGraphDestroy(captured);
             }
+            (void) cudaGetLastError(); // cleanup must not leave a sticky error for the retry path
 #ifdef USE_CUDA_GRAPH
             if (graph != nullptr) {
                 graph->disable_due_to_failed_graph_capture = true;
@@ -7561,7 +7573,9 @@ static ggml_backend_event_t ggml_backend_cuda_event_new(ggml_backend_t backend) 
 }
 
 static void ggml_backend_cuda_event_free(ggml_backend_event_t event) {
-    CUDA_CHECK(cudaEventDestroy((cudaEvent_t)event->context));
+    if (cudaEventDestroy((cudaEvent_t) event->context) != cudaSuccess) {
+        cudaGetLastError();
+    }
 
     delete event;
 }

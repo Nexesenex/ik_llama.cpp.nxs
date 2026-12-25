@@ -652,7 +652,7 @@ static bool ggml_cuda_moe_ffn_enqueue_hit_rows(ggml_backend_cuda_context & ctx,
     const size_t down_row_bytes = resource.device_down_input_q8_1_bytes / resource.draw_capacity;
     if (cudaMemcpyAsync(resource.device_slots + draw_offset,
                 resource.host_hit_slots + draw_offset, slots_bytes,
-                cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+                cudaMemcpyHostToDevice, stream) != cudaSuccess) { (void) cudaGetLastError(); return false; }
 
     const int64_t up_padded = GGML_PAD(b.layout.n_embd, MATRIX_ROW_PADDING);
     const bool up_gate_f16 = b.layout.up->type == GGML_TYPE_F16;
@@ -683,13 +683,13 @@ static bool ggml_cuda_moe_ffn_enqueue_hit_rows(ggml_backend_cuda_context & ctx,
                 resource.device_hidden + draw_offset * b.layout.n_ff,
                 b.layout.n_embd, b.layout.n_ff, b.layout.bank_up->nb[2], b.layout.bank_gate->nb[2],
                 b.layout.unary_op, b.layout.limit, n_hits);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     } else {
         quantize_row_q8_1_cuda((const float *) activation_data,
                 (char *) resource.device_up_input_q8_1 + draw_offset * up_row_bytes,
                 b.layout.n_embd, 1, 1, up_padded, b.layout.up->type, stream);
         kernels_started = true;
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         // ggml_moe_ffn_unary_supported() rejects SITU_GLU, so the SiTU
         // beta parameters added to the fused MMVQ entry point are unused here.
         ggml_cuda_op_fused_mul_mat_vec_q_id(ctx, b.layout.bank_up, &activation, &ids, &hidden, nullptr, nullptr,
@@ -697,7 +697,7 @@ static bool ggml_cuda_moe_ffn_enqueue_hit_rows(ggml_backend_cuda_context & ctx,
                 (const char *) resource.device_up_input_q8_1 + draw_offset * up_row_bytes,
                 resource.device_hidden + draw_offset * b.layout.n_ff, 0, b.layout.n_ff, 1,
                 up_padded, b.layout.unary_op, b.layout.limit, 0.0f, 0.0f, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     const int64_t down_padded = GGML_PAD(b.layout.n_ff, MATRIX_ROW_PADDING);
@@ -713,12 +713,12 @@ static bool ggml_cuda_moe_ffn_enqueue_hit_rows(ggml_backend_cuda_context & ctx,
                 resource.device_hidden + draw_offset * b.layout.n_ff,
                 resource.device_slots + draw_offset, resource.device_down + down_offset,
                 b.layout.n_ff, b.layout.n_embd, b.layout.bank_down->nb[2], n_hits);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     } else {
         quantize_row_q8_1_cuda(resource.device_hidden + draw_offset * b.layout.n_ff,
                 (char *) resource.device_down_input_q8_1 + draw_offset * down_row_bytes,
                 b.layout.n_ff, n_hits, 1, down_padded, b.layout.down->type, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
         ggml_tensor down_input = hidden;
         down_input.ne[1] = 1;
         down_input.ne[2] = 1;
@@ -736,7 +736,7 @@ static bool ggml_cuda_moe_ffn_enqueue_hit_rows(ggml_backend_cuda_context & ctx,
                 (const char *) b.layout.bank_down->data, nullptr,
                 (const char *) resource.device_down_input_q8_1 + draw_offset * down_row_bytes,
                 resource.device_down + down_offset, 0, b.layout.n_embd, 1, down_padded, stream);
-        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK_OOM(cudaGetLastError());
     }
 
     return true;
@@ -756,7 +756,7 @@ static bool ggml_cuda_moe_ffn_reduce_commit(ggml_backend_cuda_context & ctx, ggm
         const float * cpu_partial = resource.host_output + size_t(token) * b.layout.n_embd;
         resource.host_hit_routes[route_offset + n_hits] = 1.0f;
         if (cudaMemcpyAsync((char *) resource.device_down + offset, cpu_partial,
-                    bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) return false;
+                    bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     }
     if (routes_staged) {
         const size_t route_bytes = size_t(n_rows) * sizeof(float);
@@ -788,11 +788,11 @@ static bool ggml_cuda_moe_ffn_reduce_commit(ggml_backend_cuda_context & ctx, ggm
     reduce_output.src[0] = &reduce_input;
     reduce_output.src[1] = &routes;
     ggml_cuda_op_mul_multi_add(ctx, &reduce_output);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     const size_t output_bytes = size_t(b.layout.n_embd) * sizeof(float);
     if (cudaMemcpyAsync((char *) op->data + size_t(token) * op->nb[1],
                 reduce_output.data, output_bytes,
-                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) return false;
+                cudaMemcpyDeviceToDevice, stream) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
 }
 
@@ -1266,7 +1266,7 @@ GGML_CALL int32_t ggml_backend_cuda_moe_ffn_cpu_resource_register(ggml_backend_t
     const size_t output_bytes = sizes.output;
     const size_t host_bytes = sizes.host_stage;
     ggml_cuda_set_device(ctx->device);
-    if (cudaHostAlloc(&state->host_stage, host_bytes, cudaHostAllocPortable) != cudaSuccess) return -1;
+    if (cudaHostAlloc(&state->host_stage, host_bytes, cudaHostAllocPortable) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
     // Background fills from pageable expert rows pay the WDDM staging cost on
     // the fill thread. Keep a small pinned bounce buffer when the runtime
     // allows it; otherwise the fill worker falls back to direct copies.
@@ -1297,7 +1297,7 @@ GGML_CALL int32_t ggml_backend_cuda_moe_ffn_cpu_resource_register(ggml_backend_t
         !alloc_device((void **) &state->device_hidden, hidden_bytes) ||
         !alloc_device((void **) &state->device_down, down_bytes) ||
         !alloc_device((void **) &state->device_output, output_bytes) ||
-        cudaEventCreateWithFlags(&state->hit_kernels_done, cudaEventDisableTiming) != cudaSuccess) return -1;
+        cudaEventCreateWithFlags(&state->hit_kernels_done, cudaEventDisableTiming) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
 
     state->fill_stream = ctx->moe_fill_stream();
 

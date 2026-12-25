@@ -297,8 +297,12 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
                 if (size_per_device > this_ctx->copy_size) {
                     if (this_ctx->copy_buffer) {
                         CUDA_CHECK(cudaFree(this_ctx->copy_buffer));
+                        // Clear before reallocating: if the _OOM malloc below
+                        // throws, a retry must not reuse the freed buffer.
+                        this_ctx->copy_buffer = nullptr;
+                        this_ctx->copy_size = 0;
                     }
-                    CUDA_CHECK(ggml_cuda_device_malloc(&this_ctx->copy_buffer, size_per_device, this_ctx->device));
+                    CUDA_CHECK_OOM(ggml_cuda_device_malloc(&this_ctx->copy_buffer, size_per_device, this_ctx->device));
                     this_ctx->copy_size = size_per_device;
                 }
             }
@@ -535,8 +539,12 @@ void ggml_cuda_op_reduce([[maybe_unused]] ggml_backend_cuda_context & ctx, ggml_
     if (required_size > ctx.copy_size) {
         if (ctx.copy_buffer) {
             CUDA_CHECK(cudaFree(ctx.copy_buffer));
+            // Clear before reallocating: if the _OOM malloc below throws,
+            // a retry must not reuse the freed buffer.
+            ctx.copy_buffer = nullptr;
+            ctx.copy_size = 0;
         }
-        CUDA_CHECK(ggml_cuda_device_malloc(&ctx.copy_buffer, required_size, ctx.device));
+        CUDA_CHECK_OOM(ggml_cuda_device_malloc(&ctx.copy_buffer, required_size, ctx.device));
         ctx.copy_size = required_size;
     }
     auto ptr = (char *)ctx.copy_buffer;

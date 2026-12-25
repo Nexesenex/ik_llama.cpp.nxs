@@ -144,23 +144,25 @@ static __global__ void f8_lt_up_gate(const T * up, const T * gate, const float *
 
 struct ggml_cuda_f8_lt_context {
     struct plan {
-        cublasLtMatmulDesc_t op;
-        cublasLtMatrixLayout_t a, b, d;
-        cublasLtMatmulAlgo_t algo;
+        cublasLtMatmulDesc_t op = nullptr;
+        cublasLtMatrixLayout_t a = nullptr, b = nullptr, d = nullptr;
+        cublasLtMatmulAlgo_t algo = {};
         bool supported = false;
         ~plan() {
-            CUBLAS_CHECK(cublasLtMatmulDescDestroy(op));
-            CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(a));
-            CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(b));
-            CUBLAS_CHECK(cublasLtMatrixLayoutDestroy(d));
+            // Handles stay null when creation throws; destructors must not
+            // abort (this runs during OOM unwinding), so destroy + ignore.
+            if (op) { (void) cublasLtMatmulDescDestroy(op); }
+            if (a)  { (void) cublasLtMatrixLayoutDestroy(a); }
+            if (b)  { (void) cublasLtMatrixLayoutDestroy(b); }
+            if (d)  { (void) cublasLtMatrixLayoutDestroy(d); }
         }
     };
     static constexpr size_t workspace_size = 32*1024*1024;
     int device;
     int shared_limit[2] = {};
-    cublasLtHandle_t handle;
-    void * workspace;
-    float * max_scale;
+    cublasLtHandle_t handle = nullptr;
+    void * workspace = nullptr;
+    float * max_scale = nullptr;
     std::map<std::array<int,6>, std::unique_ptr<plan>> plans;
 
     explicit ggml_cuda_f8_lt_context(int device) : device(device) {
@@ -172,9 +174,10 @@ struct ggml_cuda_f8_lt_context {
     ~ggml_cuda_f8_lt_context() {
         ggml_cuda_set_device(device);
         plans.clear();
-        CUDA_CHECK(cudaFree(workspace));
-        CUDA_CHECK(cudaFree(max_scale));
-        CUBLAS_CHECK(cublasLtDestroy(handle));
+        if (workspace)  { (void) cudaFree(workspace); }
+        if (max_scale)  { (void) cudaFree(max_scale); }
+        if (handle)     { (void) cublasLtDestroy(handle); }
+        (void) cudaGetLastError();
     }
     plan & get(int m, int k, int n, int ldc, bool bf16 = false, bool fold = false) {
         const std::array<int,6> shape{m,k,n,ldc,bf16,fold};
@@ -209,6 +212,7 @@ struct ggml_cuda_f8_lt_context {
         int count = 0, selected = -1;
         auto status = cublasLtMatmulAlgoGetHeuristic(handle, p->op, p->a, p->b, p->d, p->d, preference, 32, results, &count);
         if (status != CUBLAS_STATUS_NOT_SUPPORTED) CUBLAS_CHECK_OOM(status);
+        CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceDestroy(preference)); // not needed past the heuristic query
         auto attribute = [](const cublasLtMatmulAlgo_t & algo, cublasLtMatmulAlgoConfigAttributes_t attr) {
             int value;
             size_t size;
@@ -237,7 +241,6 @@ struct ggml_cuda_f8_lt_context {
         }
         p->supported = selected >= 0;
         if (p->supported) p->algo = results[selected].algo;
-        CUBLAS_CHECK_OOM(cublasLtMatmulPreferenceDestroy(preference));
         return *plans.emplace(shape, std::move(p)).first->second;
     }
     bool matmul(int m, int k, int n, int ldc, const char * weight, const uint8_t * activation, void * output, cudaStream_t stream,

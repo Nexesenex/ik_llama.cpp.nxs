@@ -773,9 +773,9 @@ static size_t quantize_qk_imatrix_generic(const float * src, void * dst, int64_t
     const int32_t blocks_per_row = (int32_t)(n_per_row/QK_K);
     const int64_t chunk_blocks = std::max<int64_t>(1, (128ll << 20)/(QK_K*(int64_t)sizeof(float)));
     float * q_dev = nullptr;
-    if (cudaMalloc(&q_dev, n_per_row*sizeof(float)) != cudaSuccess) return 0;
+    if (cudaMalloc(&q_dev, n_per_row*sizeof(float)) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
     if (cudaMemcpy(q_dev, imatrix, n_per_row*sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(q_dev); return 0;
+        cudaFree(q_dev); { (void) cudaGetLastError(); return 0; }
     }
     auto launch = [&](float * dx, uint8_t * dy, int64_t base, int64_t nblocks, cudaStream_t st) {
         kernel<<<(unsigned)((nblocks + 256 - 1)/256), 256, 0, st>>>(

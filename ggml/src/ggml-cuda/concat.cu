@@ -348,8 +348,8 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             const char * s0 = (const char *) src0->data + (src0->ne[3] == 1 ? 0 : i3*slice0);
             const char * s1 = (const char *) src1->data + (src1->ne[3] == 1 ? 0 : i3*slice1);
             char * d = (char *) dst->data + i3*slice_dst;
-            CUDA_CHECK(cudaMemcpyAsync(d, s0, slice0, cudaMemcpyDeviceToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d + slice0, s1, slice1, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync(d, s0, slice0, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK_OOM(cudaMemcpyAsync(d + slice0, s1, slice1, cudaMemcpyDeviceToDevice, stream));
         }
         return;
     }

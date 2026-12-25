@@ -137,5 +137,5 @@ void ggml_cuda_op_delta_product(ggml_backend_cuda_context & ctx, ggml_tensor * d
         case  64: launch_delta_product< 64>(ctx, dst); break;
         case 128: launch_delta_product<128>(ctx, dst); break;
     }
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
 }

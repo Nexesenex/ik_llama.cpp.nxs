@@ -155,7 +155,7 @@ static void launch_mmq_ids_helper(
     // entries would be uninitialized pool memory, and quantize_mmq_q8_1_cuda_id reads ALL of them
     // (ne12*n_expert_used rows), causing out-of-bounds reads of src1. Zero them so dropped rows
     // map to src1 row 0 (valid reads; those q8_1 rows are never consumed by mul_mat_q_id).
-    CUDA_CHECK(cudaMemsetAsync(ids_src1, 0, size_t(n_tokens)*n_expert_used*sizeof(int32_t), stream));
+    CUDA_CHECK_OOM(cudaMemsetAsync(ids_src1, 0, size_t(n_tokens)*n_expert_used*sizeof(int32_t), stream));
 
     const dim3 num_blocks(n_experts, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
@@ -234,7 +234,7 @@ bool ggml_cuda_zero_mmq_id_dropped_rows(ggml_tensor * dst, const ggml_tensor * i
             (float *) dst->data, (const int32_t *) ids->data,
             dst->ne[0], (int64_t) dst->nb[1]/sizeof(float), (int64_t) dst->nb[2]/sizeof(float),
             (int64_t) ids->nb[1]/sizeof(int32_t), n_experts, n_expert_used, n_tokens);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK_OOM(cudaGetLastError());
     return true;
 }
 

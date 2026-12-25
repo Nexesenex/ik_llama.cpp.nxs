@@ -728,9 +728,7 @@ static void solve_tri_f32_cublas(
     // Restore previous math mode
     cublasSetMathMode(handle, prev_math_mode);
 
-    if (status != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "cuBLAS batched TRSM failed: %d\n", (int) status);
-    }
+    CUBLAS_CHECK_OOM(status);
 }
 
 static void solve_tri_f32_cuda(const float * A,
