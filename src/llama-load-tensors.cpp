@@ -8702,7 +8702,10 @@ bool create_tensors_helper::create_tensors() {
                             }
                         }
                     }
-                    auto split = create_split(layer.ffn_down->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down), model.split_vram_reserve_factor,
+                    // one split decision feeds down+up+gate: the byte target must
+                    // account for all three increments mem_used is about to take
+                    const size_t ffn_bytes = ggml_nbytes(layer.ffn_down) + ggml_nbytes(layer.ffn_up) + ggml_nbytes(layer.ffn_gate);
+                    auto split = create_split(layer.ffn_down->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ffn_bytes, model.split_vram_reserve_factor,
                         model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
                     LLAMA_LOG_DEBUG("  split_ffn:"); for ([[maybe_unused]] auto s : split) LLAMA_LOG_DEBUG(" %d", s); LLAMA_LOG_DEBUG("\n");
                     prepare_split_tensors(0, ctx_split, layer.ffn_down, layer.split_ffn_down, split, mem_used);
@@ -8736,7 +8739,19 @@ bool create_tensors_helper::create_tensors() {
                             }
                         }
                     }
-                    ffn_split = create_split(layer.ffn_down_exps->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_exps), model.split_vram_reserve_factor,
+                    // one split decision feeds down+up/gate (+split _b variants):
+                    // account every distributed tensor's bytes, mirrors excluded
+                    size_t ffn_bytes = ggml_nbytes(layer.ffn_down_exps);
+                    if (layer.ffn_up_gate_exps) {
+                        ffn_bytes += ggml_nbytes(layer.ffn_up_gate_exps);
+                        if (layer.ffn_up_gate_exps_b) ffn_bytes += ggml_nbytes(layer.ffn_up_gate_exps_b);
+                    } else {
+                        if (layer.ffn_up_exps)   ffn_bytes += ggml_nbytes(layer.ffn_up_exps);
+                        if (layer.ffn_gate_exps) ffn_bytes += ggml_nbytes(layer.ffn_gate_exps);
+                        if (layer.ffn_up_exps_b)   ffn_bytes += ggml_nbytes(layer.ffn_up_exps_b);
+                        if (layer.ffn_gate_exps_b) ffn_bytes += ggml_nbytes(layer.ffn_gate_exps_b);
+                    }
+                    ffn_split = create_split(layer.ffn_down_exps->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ffn_bytes, model.split_vram_reserve_factor,
                         model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
                     if (const char * sd = getenv("GGML_SPLIT_DEBUG"); sd && sd[0] == '1') {
                         LLAMA_LOG_INFO("SPLITDBG layer %d ffn_exps:", il); for (auto s : ffn_split) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");
@@ -8892,7 +8907,11 @@ bool create_tensors_helper::create_tensors() {
                                     }
                                 }
                             }
-                            split = create_split(layer.ffn_down_shexp->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ggml_nbytes(layer.ffn_down_shexp), model.split_vram_reserve_factor,
+                            // one split decision feeds down+up+gate_shexp: account all three
+                            size_t ffn_bytes = ggml_nbytes(layer.ffn_down_shexp);
+                            if (layer.ffn_up_shexp)   ffn_bytes += ggml_nbytes(layer.ffn_up_shexp);
+                            if (layer.ffn_gate_shexp) ffn_bytes += ggml_nbytes(layer.ffn_gate_shexp);
+                            split = create_split(layer.ffn_down_shexp->ne[0], ffn_granularity, cur_splits, mem_used, vram_free, vram_total, ffn_bytes, model.split_vram_reserve_factor,
                                 model.split_tensor_split_factor, model.split_vram_free_factor, model.split_usage_penalty_factor);
                         }
                     }
