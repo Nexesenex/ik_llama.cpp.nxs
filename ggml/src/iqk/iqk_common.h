@@ -710,7 +710,7 @@ template <int scale_block> struct Q8KRowRepacker<16, scale_block> {
     alignas(64) float   drow[16];
     alignas(64) float   inv[16];
     float d0 = 1.f;
-    IQK_ALWAYS_INLINE inline void row(int k, float d, float d0_row, const __m256i * qx, const int16_t * scales, float *, int8_t *) {
+    IQK_ALWAYS_INLINE void row(int k, float d, float d0_row, const __m256i * qx, const int16_t * scales, float *, int8_t *) {
         d0 = d0_row;
         drow[k] = d;
         auto max_i16 = _mm512_setzero_si512();
@@ -734,7 +734,7 @@ template <int scale_block> struct Q8KRowRepacker<16, scale_block> {
         for (int k = 0; k < 16; ++k) rescale(prod + 8*k, inv[k], !((small >> k) & 1), stage + k);
         transpose_xor(stage, y_qs);
     }
-    static IQK_ALWAYS_INLINE inline void rescale(const __m512i * prod, float inv, bool needs_scaling, __m256i * stage) {
+    static IQK_ALWAYS_INLINE void rescale(const __m512i * prod, float inv, bool needs_scaling, __m256i * stage) {
         if (needs_scaling) {
             auto scale = _mm512_set1_ps(inv);
             for (int ib32 = 0; ib32 < 8; ++ib32) {
@@ -1040,7 +1040,7 @@ static void mul_mat_qX_K_q8_K_T(int n, const void * vx, size_t bx, const DataInf
     }
 }
 
-static IQK_ALWAYS_INLINE inline int32x4_t interleaved_dotq(const int8x16_t * qx, const int8x16x2_t& y) {
+static IQK_ALWAYS_INLINE int32x4_t interleaved_dotq(const int8x16_t * qx, const int8x16x2_t& y) {
     auto sumi = vdupq_n_s32(0);
     sumi = vdotq_laneq_s32(sumi, qx[0], y.val[0], 0);
     sumi = vdotq_laneq_s32(sumi, qx[1], y.val[1], 0);
@@ -1053,7 +1053,7 @@ static IQK_ALWAYS_INLINE inline int32x4_t interleaved_dotq(const int8x16_t * qx,
     return sumi;
 }
 
-static IQK_ALWAYS_INLINE inline int32x4x2_t interleaved_dotq_b16(const int8x16_t * qx, const int8x16x2_t& y) {
+static IQK_ALWAYS_INLINE int32x4x2_t interleaved_dotq_b16(const int8x16_t * qx, const int8x16x2_t& y) {
     int32x4x2_t sumi = { vdupq_n_s32(0), vdupq_n_s32(0) };
     sumi.val[0] = vdotq_laneq_s32(sumi.val[0], qx[0], y.val[0], 0);
     sumi.val[1] = vdotq_laneq_s32(sumi.val[1], qx[1], y.val[1], 0);
@@ -1066,7 +1066,7 @@ static IQK_ALWAYS_INLINE inline int32x4x2_t interleaved_dotq_b16(const int8x16_t
     return sumi;
 }
 
-static IQK_ALWAYS_INLINE inline int32x4_t interleaved_dotq(const int8x16_t * qx, const int8x16_t& y) {
+static IQK_ALWAYS_INLINE int32x4_t interleaved_dotq(const int8x16_t * qx, const int8x16_t& y) {
     auto sumi = vdupq_n_s32(0);
     sumi = vdotq_laneq_s32(sumi, qx[0], y, 0);
     sumi = vdotq_laneq_s32(sumi, qx[1], y, 1);
@@ -1075,7 +1075,7 @@ static IQK_ALWAYS_INLINE inline int32x4_t interleaved_dotq(const int8x16_t * qx,
     return sumi;
 }
 
-static IQK_ALWAYS_INLINE inline void prepare_iq4_nl_quants(const int8x16_t& values, const uint8x16_t& m4, const uint8x16x4_t& bits, int8x16_t * qx) {
+static IQK_ALWAYS_INLINE void prepare_iq4_nl_quants(const int8x16_t& values, const uint8x16_t& m4, const uint8x16x4_t& bits, int8x16_t * qx) {
     qx[0] = vqtbl1q_s8(values, vandq_u8(bits.val[0], m4));   //  0...3 from the 4 rows
     qx[1] = vqtbl1q_s8(values, vandq_u8(bits.val[1], m4));   // 16..19
     qx[2] = vqtbl1q_s8(values, vandq_u8(bits.val[2], m4));   //  4...7
@@ -1086,7 +1086,7 @@ static IQK_ALWAYS_INLINE inline void prepare_iq4_nl_quants(const int8x16_t& valu
     qx[7] = vqtbl1q_s8(values, vshrq_n_u8(bits.val[3], 4));  // 28..31
 }
 
-static IQK_ALWAYS_INLINE inline void prepare_iq4_nl_quants_r8(const int8x16_t& values, const uint8x16_t& m4, const uint8x16x2_t& bits, int8x16_t * qx) {
+static IQK_ALWAYS_INLINE void prepare_iq4_nl_quants_r8(const int8x16_t& values, const uint8x16_t& m4, const uint8x16x2_t& bits, int8x16_t * qx) {
     qx[0] = vqtbl1q_s8(values, vandq_u8(  bits.val[0], m4));
     qx[1] = vqtbl1q_s8(values, vshrq_n_u8(bits.val[0],  4));
     qx[2] = vqtbl1q_s8(values, vandq_u8(  bits.val[1], m4));

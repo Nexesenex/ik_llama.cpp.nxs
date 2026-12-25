@@ -171,7 +171,7 @@ struct Trellis3 {
             return _mm256_permutevar8x32_epi32(aux[0], shuffle);
         }
     }
-    IQK_ALWAYS_INLINE inline void next_128(const uint32_t * val, __m256i * result) const {
+    IQK_ALWAYS_INLINE void next_128(const uint32_t * val, __m256i * result) const {
         // Even though we only have 16 vector registers in AVX2, this is still faster
         __m256i aux[16];
         auto perm = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
@@ -213,7 +213,7 @@ struct Trellis3 {
             }
         }
     }
-    IQK_ALWAYS_INLINE inline void next_128(__m256i val, __m256i * result) const {
+    IQK_ALWAYS_INLINE void next_128(__m256i val, __m256i * result) const {
         // Even though we only have 16 vector registers in AVX2, this is still faster
         __m256i aux[16];
         __m256i tmp[2];
@@ -263,7 +263,7 @@ struct Trellis3 {
             }
         }
     }
-    IQK_ALWAYS_INLINE inline void next_128(const uint16_t * val, uint32_t v0, __m256i * result) const {
+    IQK_ALWAYS_INLINE void next_128(const uint16_t * val, uint32_t v0, __m256i * result) const {
         // Even though we only have 16 vector registers in AVX2, this is still faster
         __m256i aux[16];
         for (int k = 0; k < 4; ++k) {
@@ -1109,7 +1109,7 @@ struct Trellis3Z {
                               _mm512_setr_epi32(8, 8, 8, 8, 10, 10, 10, 10, 12, 12, 12, 12, 14, 14, 14, 14)};
     const __m512i idx_c[2] = {_mm512_setr_epi32(1, 1, 1, 1, 3, 3, 3, 3,  5,  5,  5,  5,  7,  7,  7,  7),
                               _mm512_setr_epi32(9, 9, 9, 9, 11, 11, 11, 11, 13, 13, 13, 13, 15, 15, 15, 15)};
-    IQK_ALWAYS_INLINE inline __m512i next64(__m512i seeds, int half) const {
+    IQK_ALWAYS_INLINE __m512i next64(__m512i seeds, int half) const {
         const auto mask = _mm512_set1_epi32(0x3f3f3f3f);
         const auto ones = _mm512_set1_epi32(0x01010101);
         const auto offset = _mm512_set1_epi32(-126);
@@ -1121,7 +1121,7 @@ struct Trellis3Z {
         auto D = _mm512_dpbusd_epi32(offset, _mm512_and_si512(_mm512_mullo_epi32(c, khi), mask), ones);
         return _mm512_abs_epi8(_mm512_packs_epi16(_mm512_packs_epi32(A, B), _mm512_packs_epi32(C, D)));
     }
-    IQK_ALWAYS_INLINE inline __m512i next64s(__m512i seeds, int half) const {
+    IQK_ALWAYS_INLINE __m512i next64s(__m512i seeds, int half) const {
         const auto mask = _mm512_set1_epi32(0x3f3f3f3f);
         const auto ones = _mm512_set1_epi32(0x01010101);
         const auto offset = _mm512_set1_epi32(-126);
@@ -1133,7 +1133,7 @@ struct Trellis3Z {
         auto D = _mm512_dpbusd_epi32(offset, _mm512_and_si512(_mm512_mullo_epi32(c, khi), mask), ones);
         return _mm512_packs_epi16(_mm512_packs_epi32(A, B), _mm512_packs_epi32(C, D));
     }
-    IQK_ALWAYS_INLINE inline __m512i next64u(__m512i seeds, int half) const {
+    IQK_ALWAYS_INLINE __m512i next64u(__m512i seeds, int half) const {
         const auto mask = _mm512_set1_epi32(0x3f3f3f3f);
         const auto ones = _mm512_set1_epi32(0x01010101);
         const auto offset = _mm512_set1_epi32(2);
@@ -1419,7 +1419,7 @@ void mul_mat_iq2_kt_q8_k_zmm(int n, const void * vx, size_t bx, const DataInfo& 
 struct IQ1KTSeeds {
     const __m512i sh_perm = _mm512_set_epi16(7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
     const __m512i sh_bits = _mm512_set1_epi64(0x0080004000200010);
-    IQK_ALWAYS_INLINE inline __m512i indices(const uint8_t * sh, __m256i ql, __m128i qh) const {
+    IQK_ALWAYS_INLINE __m512i indices(const uint8_t * sh, __m256i ql, __m128i qh) const {
         auto qh16 = _mm256_cvtepu8_epi16(qh);
         auto hi = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(_mm256_slli_epi16(qh16, 8)), _mm256_slli_epi16(qh16, 4), 1),
                                    _mm512_set1_epi16(0xf00));
@@ -1432,7 +1432,7 @@ struct IQ1KTSeeds {
 #endif
         return _mm512_mask_add_epi16(idx, b13, idx, _mm512_set1_epi16(0x1000));
     }
-    IQK_ALWAYS_INLINE inline void make(const uint8_t * sh, __m256i ql, __m128i qh, __m512i & seeds_l, __m512i & seeds_h) const {
+    IQK_ALWAYS_INLINE void make(const uint8_t * sh, __m256i ql, __m128i qh, __m512i & seeds_l, __m512i & seeds_h) const {
         const auto offset = _mm512_set1_epi32(4096);
         auto idx = indices(sh, ql, qh);
         seeds_l = _mm512_add_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(idx)), offset);
@@ -1667,7 +1667,7 @@ struct Trellis4Z {
                             _mm512_setr_epi32(1, 1, 1, 1, 5, 5, 5, 5,  9,  9,  9,  9, 13, 13, 13, 13),
                             _mm512_setr_epi32(2, 2, 2, 2, 6, 6, 6, 6, 10, 10, 10, 10, 14, 14, 14, 14),
                             _mm512_setr_epi32(3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15)};
-    IQK_ALWAYS_INLINE inline __m512i next64s(__m512i seeds) const {
+    IQK_ALWAYS_INLINE __m512i next64s(__m512i seeds) const {
         const auto mask = _mm512_set1_epi32(0x3f3f3f3f);
         const auto ones = _mm512_set1_epi32(0x01010101);
         const auto offset = _mm512_set1_epi32(-126);
@@ -1677,7 +1677,7 @@ struct Trellis4Z {
         }
         return _mm512_packs_epi16(_mm512_packs_epi32(v[0], v[1]), _mm512_packs_epi32(v[2], v[3]));
     }
-    IQK_ALWAYS_INLINE inline __m512i next64u(__m512i seeds) const {
+    IQK_ALWAYS_INLINE __m512i next64u(__m512i seeds) const {
         const auto mask = _mm512_set1_epi32(0x3f3f3f3f);
         const auto ones = _mm512_set1_epi32(0x01010101);
         const auto offset = _mm512_set1_epi32(2);
@@ -1695,7 +1695,7 @@ struct IQ4KTSeeds {
                                 _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
                                 _mm512_setr_epi32(4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5),
                                 _mm512_setr_epi32(6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7)};
-    IQK_ALWAYS_INLINE inline __m512i index(const block_iq4_kt& x, __m512i shb, int c) const {
+    IQK_ALWAYS_INLINE __m512i index(const block_iq4_kt& x, __m512i shb, int c) const {
         const uint8_t * ql = (const uint8_t *)(x.qs + 8);
         const uint8_t * qh = ql + 64;
         auto q = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(ql + 16*c)));
@@ -1706,7 +1706,7 @@ struct IQ4KTSeeds {
         auto off = _mm512_slli_epi32(_mm512_and_si512(sh, _mm512_set1_epi32(1)), 15);
         return _mm512_or_si512(_mm512_or_si512(_mm512_or_si512(q, h), hi), off);
     }
-    IQK_ALWAYS_INLINE inline __m512i make(const block_iq4_kt& x, __m512i shb, int c) const {
+    IQK_ALWAYS_INLINE __m512i make(const block_iq4_kt& x, __m512i shb, int c) const {
         return _mm512_add_epi32(index(x, shb, c), _mm512_set1_epi32(4096));
     }
 };
