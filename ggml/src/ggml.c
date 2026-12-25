@@ -7403,7 +7403,7 @@ struct ggml_tensor * ggml_hadamard(
 
     GGML_ASSERT(n > 1);                    // no point in Hadamard transforms with less than 2 elements
     if (a->ne[0] % n != 0) {
-        fprintf(stderr, "%s: head size %ld is not a multiple of block size %d for tensor %s\n", __func__, a->ne[0], n, a->name);
+        fprintf(stderr, "%s: head size %" PRId64 " is not a multiple of block size %d for tensor %s\n", __func__, a->ne[0], n, a->name);
         GGML_ABORT("Fatal error");
     }
     if ((n & ~(n-1)) != n) {
@@ -11905,7 +11905,7 @@ struct ggml_tensor * ggml_indexer_mask(
     GGML_ASSERT(topk->type == GGML_TYPE_I32);
     // The mask may be padded along dim 1, so topk->ne[1] must be <= mask->ne[1]
     if (topk->ne[1] > mask->ne[1] || topk->ne[2] != mask->ne[2] || topk->ne[3] != mask->ne[3]) {
-        printf("%s: Oops. topk is %ld x %ld x %ld x %ld, mask is %ld x %ld x %ld x %ld\n", __func__,
+        printf("%s: Oops. topk is %" PRId64 " x %" PRId64 " x %" PRId64 " x %" PRId64 ", mask is %" PRId64 " x %" PRId64 " x %" PRId64 " x %" PRId64 "\n", __func__,
                 topk->ne[0], topk->ne[1], topk->ne[2], topk->ne[3],
                 mask->ne[0], mask->ne[1], mask->ne[2], mask->ne[3]);
     }
