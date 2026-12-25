@@ -9456,28 +9456,38 @@ static void llama_glm5next_kpool_plan(llama_context & lctx, const llama_batch & 
 //
 static int32_t llama_reserve_scheduler(llama_context & lctx);
 
-// Reduce n_ubatch by ~10%, rounded down to a multiple of 128 when the result
-// is at least 128. There is no artificial floor: small batches may go below
-// 128, but never to 0. Returns 0 if no further reduction is possible.
+// Reduce n_ubatch to the largest {1, 1.25, 1.5, 1.75} * 2^k value strictly
+// below it, e.g. 384 -> 320 -> 256 -> 224 -> 192 -> 160 -> 128 -> 112 ->
+// 96 -> ... -> 1, clamped to min_ubatch. There is no artificial floor:
+// small batches may go below 128, but never to 0. Returns 0 if no further
+// reduction is possible.
 static uint32_t llama_next_ubatch(uint32_t n_ubatch, uint32_t min_ubatch) {
     if (n_ubatch <= min_ubatch) {
         return 0;
     }
-    const uint32_t step = std::max<uint32_t>(1, n_ubatch / 10);
-    uint32_t next = n_ubatch > step ? n_ubatch - step : 0;
-    if (next >= 128) {
-        next = (next / 128) * 128;
+    uint64_t p = 1; // highest power of two <= n_ubatch
+    while (p * 2 <= n_ubatch) {
+        p *= 2;
+    }
+    const uint64_t q = p / 4; // mantissa quarter-step within [p, 2p)
+    uint64_t next;
+    if (n_ubatch > p) {
+        if (n_ubatch > p + 3 * q) {
+            next = p + 3 * q;
+        } else if (n_ubatch > p + 2 * q) {
+            next = p + 2 * q;
+        } else if (n_ubatch > p + q) {
+            next = p + q;
+        } else {
+            next = p;
+        }
+    } else {
+        next = p - std::max<uint64_t>(1, p / 8); // top of the octave below
     }
     if (next < min_ubatch) {
         next = min_ubatch;
     }
-    if (next >= n_ubatch) {
-        next = n_ubatch / 2;
-        if (next < min_ubatch) {
-            next = min_ubatch;
-        }
-    }
-    return next < n_ubatch ? next : 0;
+    return (next > 0 && next < n_ubatch) ? (uint32_t) next : 0;
 }
 
 // Increase a batch size by ~10%, rounded up to a multiple of 128 when the

@@ -35,21 +35,33 @@
 #define DIRECTORY_SEPARATOR '/'
 #endif // _WIN32
 
-// Reduce a batch size by ~10%, rounded down to a multiple of 128 when the
-// result is at least 128. Small batches may go below 128, but never to 0.
+// Reduce a batch size to the largest {1, 1.25, 1.5, 1.75} * 2^k value
+// strictly below it, e.g. 384 -> 320 -> 256 -> 224 -> 192 -> 160 -> 128 ->
+// 112 -> 96 -> ... -> 1 -> 0 (0 means no further reduction is possible).
 static inline int32_t common_next_batch_size(int32_t n_batch) {
     if (n_batch <= 1) {
         return 0;
     }
-    const int32_t step = n_batch / 10 > 1 ? n_batch / 10 : 1;
-    int32_t next = n_batch > step ? n_batch - step : 0;
-    if (next >= 128) {
-        next = (next / 128) * 128;
+    int64_t p = 1; // highest power of two <= n_batch
+    while (p * 2 <= n_batch) {
+        p *= 2;
     }
-    if (next >= n_batch) {
-        next = n_batch / 2;
+    const int64_t q = p / 4; // mantissa quarter-step within [p, 2p)
+    int64_t next;
+    if (n_batch > p) {
+        if (n_batch > p + 3 * q) {
+            next = p + 3 * q;
+        } else if (n_batch > p + 2 * q) {
+            next = p + 2 * q;
+        } else if (n_batch > p + q) {
+            next = p + q;
+        } else {
+            next = p;
+        }
+    } else {
+        next = p - (p / 8 > 1 ? p / 8 : 1); // top of the octave below
     }
-    return next > 0 ? next : 0;
+    return next > 0 ? (int32_t) next : 0;
 }
 
 #define die(msg)          do { fputs("error: " msg "\n", stderr);                exit(1); } while (0)
