@@ -4361,6 +4361,12 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         params.speculative.devices = parse_device_list(value);
         return true;
     }
+    if (arg == "--kv-devices") {
+        CHECK_ARG
+        std::string value(argv[i]);
+        params.kv_devices = parse_device_list(value);
+        return true;
+    }
     if (arg == "-v" || arg == "--verbose") {
         params.verbosity = 1;
         return true;
@@ -5661,6 +5667,9 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
         options.push_back({ "*",           "-devd,   --device-draft dev1,dev2",
                                                                          "comma-separated list of devices to use for offloading for the draft model (none = don't offload)\n"
                                                                          "Example: CUDA0,CUDA1,RPC[192.168.0.1:8080]\n" });
+        options.push_back({ "*",           "--kv-devices dev1,dev2",
+                                                                         "restrict attention/KV placement to these devices in tensor-parallel split mode (subset of --device; empty = all selected). Other tensor-parallel compute still uses every selected device.\n"
+                                                                         "Example: --kv-devices CUDA1,CUDA2 (keep KV off CUDA0)\n" });
         options.push_back({ "*",           "-op,   --offload-policy POLICY","set per-layer offload policy as layer_id,0|1 pairs, comma-separated" });
         options.push_back({ "*",           "-no-ooae, --no-offload-only-active-experts",
                                                                          "do not offload only active experts" });
@@ -6826,6 +6835,7 @@ static ggml_type parse_ggml_type(const char * arg) {
 struct llama_model_params common_model_params_to_llama(const gpt_params & params) {
     auto mparams = llama_model_default_params();
     mparams.devices = params.devices.c_str();
+    mparams.kv_devices = params.kv_devices.c_str();
 
 #if defined(GGML_USE_CUDA)
     // Apply --poller-warmup-fma / --poller-ping-fma-amplitude per-GPU FMA arrays BEFORE the FMA warmup is

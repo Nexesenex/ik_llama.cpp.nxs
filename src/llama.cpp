@@ -11376,6 +11376,7 @@ void llama_lora_adapter_clear(struct llama_context * ctx) {
 struct llama_model_params llama_model_default_params() {
     struct llama_model_params result = {
         /*.devices                 =*/ nullptr,
+        /*.kv_devices              =*/ nullptr,
         /*.n_gpu_layers                =*/ -1,
         /*.mla                         =*/ 0,
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
@@ -11764,6 +11765,32 @@ struct llama_model * llama_model_load_from_file(
             model->devices.push_back(buffer_names[device]);
         } else {
             LLAMA_LOG_ERROR("%s backend not available.\n", device.c_str());
+        }
+    }
+
+    // resolve --kv-devices to list indices into model->devices
+    if (params.kv_devices && params.kv_devices[0] != '\0') {
+        for (auto & kv_name : string_split(params.kv_devices, ",")) {
+            auto it = buffer_names.find(kv_name);
+            if (it == buffer_names.end()) {
+                LLAMA_LOG_WARN("%s: --kv-devices entry '%s' not available, ignoring\n", __func__, kv_name.c_str());
+                continue;
+            }
+            int32_t pos = -1;
+            for (int32_t i = 0; i < (int32_t) model->devices.size(); ++i) {
+                if (model->devices[i] == it->second) {
+                    pos = i;
+                    break;
+                }
+            }
+            if (pos < 0) {
+                LLAMA_LOG_WARN("%s: --kv-devices entry '%s' is not in --device list, ignoring\n", __func__, kv_name.c_str());
+                continue;
+            }
+            model->kv_device_indices.push_back(pos);
+        }
+        if (!model->kv_device_indices.empty()) {
+            LLAMA_LOG_INFO("%s: KV cache restricted to %zu device(s) via --kv-devices (attention shards follow)\n", __func__, model->kv_device_indices.size());
         }
     }
 

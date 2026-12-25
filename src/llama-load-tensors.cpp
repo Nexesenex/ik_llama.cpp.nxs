@@ -8479,10 +8479,36 @@ bool create_tensors_helper::create_tensors() {
                         }
                     }
                 }
-                auto split_vo = create_split_fixed(layer.wo->ne[0], granularity_vo, cur_splits);
-                auto split_kq = create_split_fixed(layer.wq->ne[1], granularity_kq, cur_splits);
+                // --kv-devices: attention/KV shards only on the listed devices
+                // (renormalized shares of the current split); FFN below keeps
+                // using cur_splits over all selected devices.
+                std::vector<float> kv_splits = cur_splits;
+                if (!model.kv_device_indices.empty()) {
+                    std::vector<char> kv_in(cur_splits.size(), 0);
+                    for (int32_t pos : model.kv_device_indices) {
+                        if (pos >= 0 && pos < (int32_t) kv_in.size()) kv_in[pos] = 1;
+                    }
+                    float last_split = 0.0f;
+                    double kept = 0.0;
+                    std::vector<double> marginal(kv_splits.size(), 0.0);
+                    for (int i = 0; i < (int) kv_splits.size(); ++i) {
+                        marginal[i] = kv_in[i] ? double(kv_splits[i] - last_split) : 0.0;
+                        kept += marginal[i];
+                        last_split = kv_splits[i];
+                    }
+                    if (kept > 0.0) {
+                        double cum = 0.0;
+                        for (int i = 0; i < (int) kv_splits.size(); ++i) {
+                            cum += marginal[i] / kept;
+                            kv_splits[i] = float(cum);
+                        }
+                        kv_splits.back() = 1.0f;
+                    }
+                }
+                auto split_vo = create_split_fixed(layer.wo->ne[0], granularity_vo, kv_splits);
+                auto split_kq = create_split_fixed(layer.wq->ne[1], granularity_kq, kv_splits);
                 harmonize_attention_splits(split_kq, granularity_kq, layer.wq->ne[1],
-                                           split_vo, granularity_vo, layer.wo->ne[0], cur_splits);
+                                           split_vo, granularity_vo, layer.wo->ne[0], kv_splits);
                 if (const char * sd = getenv("GGML_SPLIT_DEBUG"); sd && sd[0] == '1') {
                     LLAMA_LOG_INFO("SPLITDBG layer %d vo:", il); for (auto s : split_vo) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");
                     LLAMA_LOG_INFO("SPLITDBG layer %d kq:", il); for (auto s : split_kq) LLAMA_LOG_INFO(" %d", s); LLAMA_LOG_INFO("\n");

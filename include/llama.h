@@ -413,6 +413,12 @@ extern "C" {
         // comma separated list of devices to use for offloading
         const char* devices;
 
+        // comma separated list of devices allowed to hold attention/KV
+        // shards in tensor-parallel split mode (subset of devices; empty =
+        // all selected devices). Tensor-parallel compute itself still uses
+        // every selected device; only attention placement is restricted.
+        const char* kv_devices;
+
         int32_t n_gpu_layers; // number of layers to store in VRAM
         int32_t mla;          // MLA implementation to use (only applicable to DeepSeek models at this point)
         enum llama_split_mode split_mode; // how to split the model across multiple GPUs

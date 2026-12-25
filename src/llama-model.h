@@ -777,6 +777,7 @@ struct llama_model {
 
     std::vector<rpc_device> rpc_servers;
     std::vector<int32_t> devices;
+    std::vector<int32_t> kv_device_indices; // list indices into devices allowed to hold attention/KV shards (empty = all)
     std::vector<int32_t> default_layer_device;
     std::vector<float>   aux_buffer;
 

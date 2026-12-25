@@ -377,6 +377,7 @@ std::string common_speculative_stage_chain_to_str(const common_params_speculativ
 
 struct gpt_params {
     std::string devices;
+    std::string kv_devices; // --kv-devices: restrict attention/KV placement to these devices (empty = all in --device)
     uint32_t seed                 = LLAMA_DEFAULT_SEED; // RNG seed
 
     int32_t n_threads             = cpu_get_num_math();
