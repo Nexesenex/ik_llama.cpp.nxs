@@ -586,101 +586,148 @@ static std::vector<int> create_split(int nr, int granularity, const std::vector<
     // the ceiling enforcement active.
     const bool apply_factors = split_tensor_split_factor != 1.0f || split_vram_free_factor != 0.0f || split_usage_penalty_factor != 0.0f ||
             std::any_of(split_vram_reserve_factor.begin(), split_vram_reserve_factor.end(), [](float x) { return x != 0.0f; });
-    std::vector<int> result(splits.size());
-    float last_split = 0;
-    int sum = 0;
     if (verbose) LLAMA_LOG_INFO("--- %s: %d chunks\n", __func__, nchunk);
-    for (int i = 0; i < (int)splits.size(); ++i) {
-        float p = splits[i] - last_split;
-        float p0 = p;
-        p += (p - 1.f*mem_used[i]/tot_memory_used);
-        if (apply_factors) {
-            float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
-            float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
-            p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
-        }
-        result[i] = roundf(p*nchunk);
-        if (result[i] < 0) result[i] = 0;
-        if (apply_factors) {
-            float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
-            size_t ceiling = (size_t)(vram_total[i] * cf);
-            size_t chunk_size = tensor_nbytes > 0 ? tensor_nbytes / nchunk : tot_memory_used / nchunk;
-            if (chunk_size == 0) chunk_size = 1;
-            if (mem_used[i] + (size_t)result[i] * chunk_size > ceiling) {
-                result[i] = std::max(0, int(vram_remaining(ceiling, mem_used[i]) / chunk_size));
-            }
-        }
-        if (verbose) LLAMA_LOG_INFO("i = %d, p0 = %g, p = %g, result = %d\n", i, p0, p, result[i]);
-        sum += result[i];
-        last_split = splits[i];
-    }
-    while (sum > nchunk) {
-        last_split = 0;
-        float best_err = -INFINITY;
-        int ibest = -1;
-        for (int i = 0; i < (int)splits.size(); ++i) {
-            if (result[i] > 0) {
-                if (apply_factors) {
-                    float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
-                    if (mem_used[i] >= vram_total[i] * cf) {
-                        last_split = splits[i];  // keep delta shares consistent for the next GPU
-                        continue;
-                    }
-                }
-                float p = splits[i] - last_split;
-                p += (p - 1.f*mem_used[i]/tot_memory_used);
-                if (apply_factors) {
-                    float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
-                    float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
-                    p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
-                }
-                float n_want = p*nchunk;
-                float err = result[i] - n_want;
-                if (err > best_err) {
-                    best_err = err; ibest = i;
-                }
-            }
+
+    const int n_dev = (int) splits.size();
+
+    // Marginal per-device shares from the cumulative breakpoints.
+    std::vector<double> share(n_dev);
+    {
+        float last_split = 0.0f;
+        double share_sum = 0.0;
+        for (int i = 0; i < n_dev; ++i) {
+            share[i] = double(splits[i] - last_split);
+            share_sum += share[i];
             last_split = splits[i];
         }
-        if (ibest < 0) break;  // all eligible GPUs at ceiling, keep surplus
-        --result[ibest];
-        --sum;
-    }
-    while (sum < nchunk) {
-        last_split = 0;
-        float best_err = -INFINITY;
-        float best_err_any = -INFINITY;
-        int ibest = -1;
-        int ibest_any = -1;
-        for (int i = 0; i < (int)splits.size(); ++i) {
-            bool at_ceiling = false;
-            if (apply_factors) {
-                float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
-                at_ceiling = mem_used[i] >= vram_total[i] * cf;
-            }
-            float p = splits[i] - last_split;
-            p += (p - 1.f*mem_used[i]/tot_memory_used);
-            if (apply_factors) {
-                float remaining_ratio = vram_remaining(vram_total[i], mem_used[i]) / float(tot_vram_total);
-                float usage_penalty = 1.f * mem_used[i] / tot_memory_used;
-                p = p * split_tensor_split_factor + remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor;
-            }
-            float n_want = p*nchunk;
-            float err = n_want - result[i];
-            if (err > best_err_any) {
-                best_err_any = err; ibest_any = i;
-            }
-            if (!at_ceiling && err > best_err) {
-                best_err = err; ibest = i;
-            }
-            last_split = splits[i];
+        if (share_sum > 0.0) {
+            for (auto & p : share) p /= share_sum;
         }
-        // Skip the ceiling only when every GPU is at/over it: dropping the remaining
-        // chunks would leave the split tensor short of `nr`, so rows would be missing
-        // from every device. Exceeding the soft VRAM reserve is the lesser evil.
-        if (ibest < 0) ibest = ibest_any;
-        ++result[ibest];
-        ++sum;
+    }
+
+    if (apply_factors) {
+        // Optional steering of the marginal shares (exact identities when
+        // the three factors are neutral, leaving only the ceiling below).
+        const std::vector<double> marginal = share;
+        double share_sum = 0.0;
+        for (int i = 0; i < n_dev; ++i) {
+            const double remaining_ratio = double(vram_remaining(vram_total[i], mem_used[i])) / double(tot_vram_total);
+            const double usage_penalty = double(mem_used[i]) / double(tot_memory_used);
+            share[i] = std::max(0.0, marginal[i] * split_tensor_split_factor +
+                    remaining_ratio * split_vram_free_factor - usage_penalty * split_usage_penalty_factor);
+            share_sum += share[i];
+        }
+        if (share_sum > 0.0) {
+            for (auto & p : share) p /= share_sum;
+        } else {
+            share = marginal;
+        }
+    }
+
+    // Deterministic cumulative-byte apportionment: aim for each device to
+    // hold share[i] of (bytes assigned so far + this tensor), given what it
+    // already holds. This is a gain-1 proportional controller: convergence
+    // to the target shares is monotone with at most one chunk of error per
+    // tensor, with no oscillation, and the first call (nothing assigned
+    // yet) degenerates to the plain share split. Devices ahead of their
+    // target get nothing from this tensor and catch up on later ones.
+    const double tot_used = double(tot_memory_used - 1); // tot_memory_used starts at 1
+    std::vector<double> ideal_chunks(n_dev);
+    double ideal_sum = 0.0;
+    for (int i = 0; i < n_dev; ++i) {
+        double ideal = 0.0;
+        if (tensor_nbytes > 0) {
+            const double ideal_bytes = share[i] * (tot_used + double(tensor_nbytes)) - double(mem_used[i]);
+            ideal = std::max(0.0, ideal_bytes) / (double(tensor_nbytes) / nchunk);
+        } else {
+            ideal = share[i] * nchunk;
+        }
+        ideal_chunks[i] = ideal;
+        ideal_sum += ideal;
+    }
+    if (ideal_sum <= 0.0) {
+        // every device ahead of target (should not happen with sum(share)=1): plain shares
+        for (int i = 0; i < n_dev; ++i) {
+            ideal_chunks[i] = share[i] * nchunk;
+        }
+    }
+
+    // Largest-remainder quantization to whole chunks (deterministic:
+    // fractional part first, then larger share, then lower index).
+    std::vector<int> result(n_dev, 0);
+    std::vector<int> order(n_dev);
+    for (int i = 0; i < n_dev; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const double fa = ideal_chunks[a] - std::floor(ideal_chunks[a]);
+        const double fb = ideal_chunks[b] - std::floor(ideal_chunks[b]);
+        if (fa != fb) return fa > fb;
+        if (share[a] != share[b]) return share[a] > share[b];
+        return a < b;
+    });
+    int assigned = 0;
+    for (int i = 0; i < n_dev; ++i) {
+        result[i] = int(std::floor(ideal_chunks[i]));
+        assigned += result[i];
+    }
+    for (int k = 0; assigned < nchunk && k < n_dev; ++k, ++assigned) {
+        result[order[k]] += 1;
+    }
+    // clamped ideals can sum above nchunk: drop the least-deserving chunks first
+    for (int k = n_dev - 1; assigned > nchunk && k >= 0; --k) {
+        while (assigned > nchunk && result[order[k]] > 0) {
+            result[order[k]] -= 1;
+            --assigned;
+        }
+    }
+    while (assigned > nchunk) { // safety net, cannot happen with the loops above
+        int ibest = 0;
+        for (int i = 1; i < n_dev; ++i) {
+            if (result[i] > result[ibest]) ibest = i;
+        }
+        if (result[ibest] == 0) break;
+        result[ibest] -= 1;
+        --assigned;
+    }
+
+    if (apply_factors) {
+        // VRAM ceiling (see get_ceiling_factor): clamp each device to its
+        // remaining room under the ceiling, then redistribute the excess
+        // chunks to devices still under theirs. If every device is at its
+        // ceiling, the excess goes to the largest-share device: rows must
+        // never be dropped, exceeding a soft reserve is the lesser evil.
+        size_t chunk_size = tensor_nbytes > 0 ? tensor_nbytes / nchunk : tot_memory_used / nchunk;
+        if (chunk_size == 0) chunk_size = 1;
+        std::vector<int> room(n_dev);
+        int excess = 0;
+        for (int i = 0; i < n_dev; ++i) {
+            const float cf = get_ceiling_factor(i, min_vram_gpu_index, split_vram_reserve_factor);
+            const size_t ceiling = (size_t) (vram_total[i] * cf);
+            room[i] = int(vram_remaining(ceiling, mem_used[i]) / chunk_size);
+            if (result[i] > room[i]) {
+                excess += result[i] - room[i];
+                result[i] = room[i];
+            }
+        }
+        for (int k = 0; excess > 0 && k < n_dev; ++k) {
+            const int i = order[k];
+            while (excess > 0 && result[i] < room[i]) {
+                result[i] += 1;
+                --excess;
+            }
+        }
+        if (excess > 0) {
+            int ibest = 0;
+            for (int i = 1; i < n_dev; ++i) {
+                if (share[i] > share[ibest]) ibest = i;
+            }
+            result[ibest] += excess;
+        }
+    }
+
+    if (verbose) {
+        for (int i = 0; i < n_dev; ++i) {
+            LLAMA_LOG_INFO("i = %d, share = %g, ideal = %g chunks, result = %d\n", i, share[i], ideal_chunks[i], result[i]);
+        }
     }
     for (auto & r : result) r *= granularity;
     int last = int(result.size()) - 1;
