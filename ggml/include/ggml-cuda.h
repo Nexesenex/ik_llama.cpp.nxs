@@ -262,6 +262,14 @@ GGML_API GGML_CALL void ggml_backend_cuda_invalidate_graphs(const void * model);
 GGML_API GGML_CALL bool ggml_backend_cuda_take_capture_oom(void);
 GGML_API GGML_CALL void ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 
+// Drop all retained CUDA graphs on this backend and release unused device
+// pool memory back to the driver (pool trim). Retained graphs are destroyed
+// first because they reference pool addresses. Call only when no compute is
+// in flight on the backend (after a synchronize), e.g. before retrying a
+// failed ubatch at a smaller size so the retry starts from a clean slate
+// instead of growing a pool that still maps the failed attempt's leftovers.
+GGML_API GGML_CALL void ggml_backend_cuda_trim_pools(ggml_backend_t backend);
+
 GGML_API GGML_CALL size_t ggml_cuda_quantize(int device, enum ggml_type type, const float * src, void * dst, int64_t nrows, int64_t n_per_row, int64_t nslice, const float * imatrix);
 
 GGML_CALL bool ggml_backend_cuda_copy_all_inputs_to_cpu(ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,

@@ -10327,6 +10327,21 @@ static int llama_decode_internal(
                     } catch (...) {
                         return -1;
                     }
+#ifdef GGML_USE_CUDA
+                    // Ditch retained CUDA graphs and mapped pool tails so
+                    // the retry starts from a clean slate (like a fresh
+                    // process at the smaller ubatch) instead of growing a
+                    // pool that still maps the failed attempt's leftovers.
+                    // Best effort: a trim failure must not lose the retry.
+                    try {
+                        for (ggml_backend_t backend : lctx.backends) {
+                            if (ggml_backend_is_cuda(backend)) {
+                                ggml_backend_cuda_trim_pools(backend);
+                            }
+                        }
+                    } catch (...) {
+                    }
+#endif
                     n_ubatch = lctx.cparams.n_ubatch;
                     continue;
                 }

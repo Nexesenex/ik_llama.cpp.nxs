@@ -7869,6 +7869,24 @@ extern "C" GGML_API GGML_CALL void ggml_backend_cuda_reset_graphs(ggml_backend_t
 #endif
 }
 
+extern "C" GGML_API GGML_CALL void ggml_backend_cuda_trim_pools(ggml_backend_t backend) {
+    if (!ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+#ifdef USE_CUDA_GRAPH
+    // Retained graphs reference pool addresses: destroy them first so the
+    // pool trim below cannot unmap memory a later replay would touch.
+    cuda_ctx->cuda_graphs.clear();
+    cuda_ctx->cur_graph = nullptr;
+#endif
+    for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+        if (cuda_ctx->pools[i]) {
+            cuda_ctx->pools[i]->trim();
+        }
+    }
+}
+
 GGML_CALL int ggml_backend_cuda_get_device_count() {
     return ggml_cuda_info().device_count;
 }
