@@ -2,17 +2,28 @@
 
 #ifdef _WIN32
 
+#include <chrono>
+#include <cstdio>
+#include <algorithm>
+
 #define NOMINMAX
 #include <windows.h>
+#if defined(__MINGW32__)
+// mingw GCC has no SAL keywords (__success, __in, ...), and nvapi's salend.h
+// undefs its empty stubs after every lite header, leaving the declarations
+// in nvapi.h itself unparseable. __NVAPI_EMPTY_SAL (salend.h's own guard)
+// keeps the stubs defined for the whole header; MSVC/clang-cl are unaffected.
+#define __NVAPI_EMPTY_SAL
+#endif
 #include <nvapi.h>
+#if defined(__MINGW32__)
+#undef __NVAPI_EMPTY_SAL
+#endif
 
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
 
-#include <chrono>
-#include <cstdio>
-#include <algorithm>
 
 // Hysteresis below the pause temperature at which a paused (too-hot) GPU
 // resumes polling, avoiding flapping right at the limit. Only used as a
@@ -424,7 +435,7 @@ void NvapiPoller::thread_func() {
         local_penalties.resize(handles.size(), 0);
     }
     std::vector<int> hot_streak(handles.size(), 0); // consecutive hot cycles per card
-    std::vector<std::chrono::steady_clock::time_point> next_due(handles.size(), {});
+    std::vector<std::chrono::steady_clock::time_point> next_due(handles.size(), std::chrono::steady_clock::time_point{}); // explicit type: bare {} is ambiguous on libstdc++
 
     while (should_run.load()) {
         const auto now = std::chrono::steady_clock::now();
