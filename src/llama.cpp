@@ -2858,13 +2858,16 @@ static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backen
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
         return;
     }
-    if (ggml_backend_buffer_is_host(s_l->buffer)) {
+    if (ggml_backend_buffer_is_host(s_l->buffer) && per_step_ssm->buffer && per_step_conv->buffer) {
         auto backend = ggml_backend_sched_get_backend_from_buffer(sched, per_step_ssm->buffer);
-        auto state = (char *)s_l->data + slot * s_l->nb[1];
-        ggml_backend_tensor_get_async(backend, per_step_conv, state, step * conv_bytes, conv_bytes);
-        ggml_backend_tensor_get_async(backend, per_step_ssm, state + conv_bytes, step * ssm_bytes, ssm_bytes);
-        backends_to_sync.insert(backend);
-        return;
+        // nullptr (unclaimed buft, e.g. CUDA_Host) falls through to the generic copy below
+        if (backend && backend == ggml_backend_sched_get_backend_from_buffer(sched, per_step_conv->buffer)) {
+            auto state = (char *)s_l->data + slot * s_l->nb[1];
+            ggml_backend_tensor_get_async(backend, per_step_conv, state, step * conv_bytes, conv_bytes);
+            ggml_backend_tensor_get_async(backend, per_step_ssm, state + conv_bytes, step * ssm_bytes, ssm_bytes);
+            backends_to_sync.insert(backend);
+            return;
+        }
     }
     auto dst_backend = ggml_backend_sched_get_tensor_backend(sched, s_l);
     // The snapshots may sit in another buffer type than s_l (per_step_alloc places them with the layer's
