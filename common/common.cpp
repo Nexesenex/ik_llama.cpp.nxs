@@ -1070,7 +1070,14 @@ static std::vector<win_flat_cpu> win_flat_cpus() {
                         free(buf);
                         return cpus;
                     }
-                    cpus.push_back({grp, bit, core, info->Processor.EfficiencyClass});
+                    // Older mingw-w64 headers lack the EfficiencyClass member (the byte
+                    // sits at offset 1, declared as Reserved[0]); read it by offset there.
+#if defined(__MINGW32__)
+                    const BYTE efficiency_class = ((const BYTE *) &info->Processor)[1];
+#else
+                    const BYTE efficiency_class = info->Processor.EfficiencyClass;
+#endif
+                    cpus.push_back({grp, bit, core, efficiency_class});
                 }
             }
             ++core;
