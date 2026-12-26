@@ -10,6 +10,11 @@
 
 static int g_fails = 0;
 
+// HEAD requires cparams.swa_compress == model.swa_compress, so ring and dense
+// contexts need models loaded with matching swa_compress settings
+static llama_model * g_model_ring  = nullptr;
+static llama_model * g_model_dense = nullptr;
+
 static void check(bool ok, const char * what) {
     printf("%s: %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) {
@@ -24,7 +29,8 @@ struct ctx_cfg {
     bool     flash_attn;
 };
 
-static llama_context * make_ctx(llama_model * model, const ctx_cfg & cfg) {
+static llama_context * make_ctx(const ctx_cfg & cfg) {
+    llama_model * model = cfg.ring ? g_model_ring : g_model_dense;
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx        = cfg.n_ctx;
     cparams.n_batch      = cfg.n_ctx;
@@ -78,7 +84,7 @@ static std::vector<uint8_t> seq_save(llama_context * ctx) {
 
 static float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b);
 
-static void check_round_trip(llama_model * model, const ctx_cfg & cfg, int32_t n_prompt,
+static void check_round_trip(const ctx_cfg & cfg, int32_t n_prompt,
         int32_t n_vocab, int32_t continue_n, const char * label) {
     std::vector<llama_token> tokens(n_prompt);
     for (int32_t i = 0; i < n_prompt; ++i) {
@@ -86,8 +92,8 @@ static void check_round_trip(llama_model * model, const ctx_cfg & cfg, int32_t n
     }
     const llama_token next_tok = (llama_token) (17 % n_vocab);
 
-    llama_context * ctx_src = make_ctx(model, cfg);
-    llama_context * ctx_dst = make_ctx(model, cfg);
+    llama_context * ctx_src = make_ctx(cfg);
+    llama_context * ctx_dst = make_ctx(cfg);
     if (ctx_src == nullptr || ctx_dst == nullptr) {
         check(false, label);
         if (ctx_src) llama_free(ctx_src);
@@ -145,9 +151,19 @@ int main(int argc, char * argv[]) {
         mparams.n_gpu_layers = atoi(ngl);
         printf("LLAMACPP_TEST_NGL: offloading %d layers\n", mparams.n_gpu_layers);
     }
+    mparams.swa_compress = true;
     auto * model = (llama_model *) llama_model_load_from_file(model_path, mparams);
     if (model == nullptr) {
         fprintf(stderr, "failed to load model at '%s'\n", model_path);
+        llama_backend_free();
+        return EXIT_FAILURE;
+    }
+    g_model_ring = model;
+    mparams.swa_compress = false;
+    g_model_dense = (llama_model *) llama_model_load_from_file(model_path, mparams);
+    if (g_model_dense == nullptr) {
+        fprintf(stderr, "failed to load model at '%s'\n", model_path);
+        llama_free_model(g_model_ring); llama_free_model(g_model_dense);
         llama_backend_free();
         return EXIT_FAILURE;
     }
@@ -160,7 +176,7 @@ int main(int argc, char * argv[]) {
     }
     if (hparams.n_swa == 0 || !has_swa_layer || !has_full_layer) {
         fprintf(stderr, "model needs n_swa > 0 and both SWA and full-attention layers to test the ring\n");
-        llama_free_model(model);
+        llama_free_model(g_model_ring); llama_free_model(g_model_dense);
         llama_backend_free();
         return EXIT_FAILURE;
     }
@@ -179,11 +195,11 @@ int main(int argc, char * argv[]) {
     const llama_token next_tok  = (llama_token) (11 % n_vocab);
     const llama_token next_tok2 = (llama_token) (13 % n_vocab);
 
-    llama_context * ctx_a = make_ctx(model, cfg_ring);
+    llama_context * ctx_a = make_ctx(cfg_ring);
     check(ctx_a != nullptr, "ring context created");
     check(ctx_a && llama_kv_self_is_swa_ring(ctx_a), "ring KV cache engaged (test is not vacuous)");
     if (ctx_a == nullptr || !llama_kv_self_is_swa_ring(ctx_a)) {
-        llama_free_model(model);
+        llama_free_model(g_model_ring); llama_free_model(g_model_dense);
         llama_backend_free();
         return EXIT_FAILURE;
     }
@@ -199,7 +215,7 @@ int main(int argc, char * argv[]) {
     const std::vector<float> logits_ref = decode_one(ctx_a, next_tok, n_prompt, n_vocab);
     check(!logits_ref.empty(), "reference continuation decoded on the saving context");
 
-    llama_context * ctx_d = make_ctx(model, cfg_dense);
+    llama_context * ctx_d = make_ctx(cfg_dense);
     check(ctx_d != nullptr && !llama_kv_self_is_swa_ring(ctx_d), "dense reference context created without a ring");
     check(ctx_d && decode_tokens(ctx_d, tokens.data(), n_prompt, 0), "dense context decoded the same prompt");
     std::vector<uint8_t> blob_dense = ctx_d ? seq_save(ctx_d) : std::vector<uint8_t>();
@@ -209,7 +225,7 @@ int main(int argc, char * argv[]) {
     printf("     ring blob %zu bytes, dense blob %zu bytes, %d cells\n",
             blob_ring.size(), blob_dense.size(), n_prompt);
 
-    llama_context * ctx_b = make_ctx(model, cfg_ring);
+    llama_context * ctx_b = make_ctx(cfg_ring);
     check(ctx_b != nullptr, "fresh ring context for restore");
     if (ctx_b != nullptr && !blob_ring.empty()) {
         const size_t n = llama_state_seq_set_data(ctx_b, blob_ring.data(), blob_ring.size(), 0, 0);
@@ -233,7 +249,7 @@ int main(int argc, char * argv[]) {
         const size_t written = full_size ? llama_state_get_data(ctx_a, blob_full.data(), blob_full.size()) : 0;
         check(written == full_size, "full ring state written completely");
 
-        llama_context * ctx_f = make_ctx(model, cfg_ring);
+        llama_context * ctx_f = make_ctx(cfg_ring);
         check(ctx_f != nullptr, "fresh ring context for full-state restore");
         if (ctx_f != nullptr && written == full_size && full_size > 0) {
             const size_t nread = llama_state_set_data(ctx_f, blob_full.data(), blob_full.size());
@@ -249,13 +265,13 @@ int main(int argc, char * argv[]) {
     }
 
     if (!blob_ring.empty()) {
-        llama_context * ctx_x = make_ctx(model, cfg_dense);
+        llama_context * ctx_x = make_ctx(cfg_dense);
         const size_t n = ctx_x ? llama_state_seq_set_data(ctx_x, blob_ring.data(), blob_ring.size(), 0, 0) : 1;
         check(n == 0, "ring blob is refused by a dense KV cache");
         if (ctx_x) llama_free(ctx_x);
     }
     if (blob_ring.size() > 64) {
-        llama_context * ctx_x = make_ctx(model, cfg_ring);
+        llama_context * ctx_x = make_ctx(cfg_ring);
         std::vector<uint8_t> trunc(blob_ring.begin(), blob_ring.end() - 16);
         const size_t n = ctx_x ? llama_state_seq_set_data(ctx_x, trunc.data(), trunc.size(), 0, 0) : 1;
         check(n == 0, "truncated ring blob is refused");
@@ -264,7 +280,7 @@ int main(int argc, char * argv[]) {
         if (ctx_x) llama_free(ctx_x);
     }
     if (!blob_dense.empty()) {
-        llama_context * ctx_x = make_ctx(model, cfg_ring);
+        llama_context * ctx_x = make_ctx(cfg_ring);
         const size_t n = ctx_x ? llama_state_seq_set_data(ctx_x, blob_dense.data(), blob_dense.size(), 0, 0) : 1;
         check(n == 0, "dense blob is refused by a ring KV cache");
         if (ctx_x) llama_free(ctx_x);
@@ -284,14 +300,14 @@ int main(int argc, char * argv[]) {
         const uint32_t bad_size_swa = ring_size_swa + 32;
         memcpy(tampered.data() + off_size_swa, &bad_size_swa, sizeof(bad_size_swa));
 
-        llama_context * ctx_x = make_ctx(model, cfg_ring);
+        llama_context * ctx_x = make_ctx(cfg_ring);
         const size_t n = ctx_x ? llama_state_seq_set_data(ctx_x, tampered.data(), tampered.size(), 0, 0) : 1;
         check(n == 0, "blob with a mismatched ring window size is refused");
         if (ctx_x) llama_free(ctx_x);
     }
 
     {
-        llama_context * ctx_r = make_ctx(model, cfg_ring);
+        llama_context * ctx_r = make_ctx(cfg_ring);
         const int32_t n_deep = std::min<int32_t>(n_prompt, (int32_t) ring_size_swa * 2);
         bool ok = ctx_r != nullptr && ring_size_swa > 0 && n_deep > (int32_t) ring_size_swa &&
                   decode_tokens(ctx_r, tokens.data(), n_deep, 0);
@@ -303,7 +319,7 @@ int main(int argc, char * argv[]) {
         const bool cleared = ok && llama_kv_cache_seq_rm(ctx_r, 0, -1, -1);
         check(cleared, "the whole-sequence removal callers fall back to is accepted");
 
-        llama_context * ctx_c = make_ctx(model, cfg_ring);
+        llama_context * ctx_c = make_ctx(cfg_ring);
         const int32_t n_short = std::min<int32_t>(n_deep, 96);
         std::vector<float> l_reused = (ok && cleared && decode_tokens(ctx_r, tokens.data(), n_short, 0))
                 ? decode_one(ctx_r, next_tok, n_short, n_vocab) : std::vector<float>();
@@ -317,7 +333,7 @@ int main(int argc, char * argv[]) {
     }
 
     {
-        llama_context * ctx_g = make_ctx(model, cfg_ring);
+        llama_context * ctx_g = make_ctx(cfg_ring);
         bool ok = ctx_g != nullptr && decode_tokens(ctx_g, tokens.data(), 64, 0);
         const std::vector<float> before = ok ? decode_one(ctx_g, next_tok, 64, n_vocab) : std::vector<float>();
         if (ctx_g) {
@@ -326,7 +342,7 @@ int main(int argc, char * argv[]) {
         const std::vector<float> after = ok ? decode_one(ctx_g, next_tok, 65, n_vocab) : std::vector<float>();
         check(ok && !after.empty(), "explicit llama_kv_cache_defrag() on a ring context is refused, not fatal");
 
-        llama_context * ctx_h = make_ctx(model, cfg_ring);
+        llama_context * ctx_h = make_ctx(cfg_ring);
         bool ok2 = ctx_h != nullptr && decode_tokens(ctx_h, tokens.data(), 64, 0);
         const std::vector<float> ref  = ok2 ? decode_one(ctx_h, next_tok, 64, n_vocab) : std::vector<float>();
         check(!before.empty() && max_abs_diff(before, ref) == 0.0f, "defrag-request baseline matches a clean context");
@@ -338,22 +354,22 @@ int main(int argc, char * argv[]) {
         if (ctx_h) llama_free(ctx_h);
     }
 
-    check_round_trip(model, cfg_ring, std::max<int32_t>(8, (int32_t) hparams.n_swa / 2), n_vocab, 0,
+    check_round_trip(cfg_ring, std::max<int32_t>(8, (int32_t) hparams.n_swa / 2), n_vocab, 0,
             "short-prompt ring round-trip (no wrap yet)");
 
     ctx_cfg cfg_ring_vtrans = cfg_ring;
     cfg_ring_vtrans.flash_attn = false;
-    check_round_trip(model, cfg_ring_vtrans, n_prompt, n_vocab, 0,
+    check_round_trip(cfg_ring_vtrans, n_prompt, n_vocab, 0,
             "transposed-V ring round-trip (wrapped)");
-    check_round_trip(model, cfg_ring_vtrans, std::max<int32_t>(8, (int32_t) hparams.n_swa / 2), n_vocab, 0,
+    check_round_trip(cfg_ring_vtrans, std::max<int32_t>(8, (int32_t) hparams.n_swa / 2), n_vocab, 0,
             "transposed-V ring round-trip (no wrap yet)");
 
     if (ring_size_swa > 0) {
         const int32_t n_wrap = (int32_t) cfg_ring.n_ctx - (int32_t) ring_size_swa - 48;
         if (n_wrap > (int32_t) ring_size_swa) {
-            check_round_trip(model, cfg_ring, n_wrap, n_vocab, (int32_t) ring_size_swa + 8,
+            check_round_trip(cfg_ring, n_wrap, n_vocab, (int32_t) ring_size_swa + 8,
                     "ring round-trip, continued past the whole ring (row-major V)");
-            check_round_trip(model, cfg_ring_vtrans, n_wrap, n_vocab, (int32_t) ring_size_swa + 8,
+            check_round_trip(cfg_ring_vtrans, n_wrap, n_vocab, (int32_t) ring_size_swa + 8,
                     "ring round-trip, continued past the whole ring (transposed V)");
         } else {
             check(false, "context too small to continue past the whole ring");
@@ -363,7 +379,7 @@ int main(int argc, char * argv[]) {
     if (ctx_b) llama_free(ctx_b);
     if (ctx_d) llama_free(ctx_d);
     llama_free(ctx_a);
-    llama_free_model(model);
+    llama_free_model(g_model_ring); llama_free_model(g_model_dense);
     llama_backend_free();
 
     if (g_fails != 0) {

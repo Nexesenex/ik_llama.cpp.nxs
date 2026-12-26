@@ -10,6 +10,11 @@
 
 static int g_fails = 0;
 
+// HEAD requires cparams.swa_compress == model.swa_compress, so ring and dense
+// contexts need models loaded with matching swa_compress settings
+static llama_model * g_model_ring  = nullptr;
+static llama_model * g_model_dense = nullptr;
+
 static void check(bool ok, const char * what) {
     printf("  %s %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) {
@@ -24,7 +29,8 @@ struct ctx_cfg {
     bool     flash_attn;
 };
 
-static llama_context * make_ctx(llama_model * model, const ctx_cfg & cfg) {
+static llama_context * make_ctx(const ctx_cfg & cfg) {
+    llama_model * model = cfg.swa_compress ? g_model_ring : g_model_dense;
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx         = cfg.n_ctx;
     cparams.n_batch       = cfg.n_ctx;   // the prompt is submitted as one batch
@@ -52,10 +58,10 @@ static bool decode_range(llama_context * ctx, const int32_t * toks, int32_t n, l
     return rc == 0;
 }
 
-static uint64_t decode_phase_rebuilds(llama_model * model, const ctx_cfg & cfg,
+static uint64_t decode_phase_rebuilds(const ctx_cfg & cfg,
                                       const std::vector<int32_t> & prompt, int32_t n_gen,
                                       bool * ring_engaged, uint64_t * prefill_rebuilds) {
-    llama_context * ctx = make_ctx(model, cfg);
+    llama_context * ctx = make_ctx(cfg);
     if (ctx == nullptr) {
         return UINT64_MAX;
     }
@@ -81,9 +87,9 @@ static uint64_t decode_phase_rebuilds(llama_model * model, const ctx_cfg & cfg,
     return after - before;
 }
 
-static std::vector<float> last_logits(llama_model * model, const ctx_cfg & cfg,
+static std::vector<float> last_logits(const ctx_cfg & cfg,
                                       const std::vector<int32_t> & prompt, int32_t n_vocab) {
-    llama_context * ctx = make_ctx(model, cfg);
+    llama_context * ctx = make_ctx(cfg);
     if (ctx == nullptr || !decode_range(ctx, prompt.data(), (int32_t) prompt.size(), 0)) {
         if (ctx) {
             llama_free(ctx);
@@ -106,9 +112,19 @@ int main(int argc, char * argv[]) {
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    mparams.swa_compress = true;
     llama_model * model = (llama_model *) llama_model_load_from_file(model_path, mparams);
     if (model == nullptr) {
         fprintf(stderr, "failed to load model at '%s'\n", model_path);
+        llama_backend_free();
+        return EXIT_FAILURE;
+    }
+    g_model_ring = model;
+    mparams.swa_compress = false;
+    g_model_dense = (llama_model *) llama_model_load_from_file(model_path, mparams);
+    if (g_model_dense == nullptr) {
+        fprintf(stderr, "failed to load model at '%s'\n", model_path);
+        llama_free_model(g_model_ring); llama_free_model(g_model_dense);
         llama_backend_free();
         return EXIT_FAILURE;
     }
@@ -121,7 +137,7 @@ int main(int argc, char * argv[]) {
     }
     if (hparams.n_swa == 0 || !has_swa_layer || !has_full_layer) {
         fprintf(stderr, "model needs n_swa > 0 and both SWA and full-attention layers to test the ring\n");
-        llama_free_model(model);
+        llama_free_model(g_model_ring); llama_free_model(g_model_dense);
         llama_backend_free();
         return EXIT_FAILURE;
     }
@@ -140,8 +156,8 @@ int main(int argc, char * argv[]) {
 
     bool ring_engaged = false, dense_engaged = true;
     uint64_t ring_prefill = 0, dense_prefill = 0;
-    const uint64_t ring_rebuilds  = decode_phase_rebuilds(model, cfg_ring,  prompt, n_gen, &ring_engaged,  &ring_prefill);
-    const uint64_t dense_rebuilds = decode_phase_rebuilds(model, cfg_dense, prompt, n_gen, &dense_engaged, &dense_prefill);
+    const uint64_t ring_rebuilds  = decode_phase_rebuilds(cfg_ring,  prompt, n_gen, &ring_engaged,  &ring_prefill);
+    const uint64_t dense_rebuilds = decode_phase_rebuilds(cfg_dense, prompt, n_gen, &dense_engaged, &dense_prefill);
 
     check(ring_prefill > 0 && dense_prefill > 0,
           "rebuild counter actually counts (prefill rebuilt at least once)");
@@ -160,8 +176,8 @@ int main(int argc, char * argv[]) {
           "ring reuses the graph about as often as dense");
 
     const int32_t n_vocab = llama_n_vocab(model);
-    const std::vector<float> lr = last_logits(model, cfg_ring,  prompt, n_vocab);
-    const std::vector<float> ld = last_logits(model, cfg_dense, prompt, n_vocab);
+    const std::vector<float> lr = last_logits(cfg_ring,  prompt, n_vocab);
+    const std::vector<float> ld = last_logits(cfg_dense, prompt, n_vocab);
     check(!lr.empty() && lr.size() == ld.size(), "both contexts produced logits");
     if (!lr.empty() && lr.size() == ld.size()) {
         double max_abs = 0.0;
@@ -173,7 +189,7 @@ int main(int argc, char * argv[]) {
         check(max_abs < 1e-2, "ring selects the same attention window as dense");
     }
 
-    llama_free_model(model);
+    llama_free_model(g_model_ring); llama_free_model(g_model_dense);
     llama_backend_free();
 
     printf("%s: %d failure(s)\n", g_fails ? "FAILED" : "OK", g_fails);
