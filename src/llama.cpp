@@ -8826,7 +8826,8 @@ static int llama_decode_internal(
     std::vector<int32_t>        rg_out;
     std::vector<int32_t>        rg_perm;
 
-    if (model.arch == LLM_ARCH_QWEN4EXP && n_tokens_all > 1 &&
+    if (llm_arch_is_hybrid(model.arch) && !llm_arch_is_dsv4(model.arch) && model.arch != LLM_ARCH_INKLING2_LOOP &&
+            n_tokens_all > 1 &&
             batch_all.token && batch_all.pos && batch_all.n_seq_id && batch_all.seq_id) {
         bool already_grouped = true;
         for (uint32_t i = 1; i < n_tokens_all; ++i) {
@@ -9016,9 +9017,10 @@ static int llama_decode_internal(
                     }
 
                     if (!all_same && !all_unique && run_len < n_tokens) {
-                        n_tokens = model.arch == LLM_ARCH_QWEN4EXP ? run_len : 1;
+                        n_tokens = run_len;
                         if (n_tokens == 1) {
                             // alternating singleton sequences, nothing to group
+                            lctx.n_single_token_fallbacks++;
                             if (!warned_hybrid_mixed_repeat) {
                                 LLAMA_LOG_WARN("%s: hybrid model batch interleaves sequence ids; falling back to single-token chunking\n", __func__);
                                 warned_hybrid_mixed_repeat = true;
