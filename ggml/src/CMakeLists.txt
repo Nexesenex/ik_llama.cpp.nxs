@@ -281,6 +281,9 @@ if (GGML_CUDA)
 
         file(GLOB   GGML_SOURCES_CUDA "ggml-cuda/*.cu")
         list(APPEND GGML_SOURCES_CUDA "ggml-cuda.cu")
+        # the disabled stubs are appended conditionally below; the *.cu glob above
+        # would otherwise always pull them in and duplicate the real FA/MMQ symbols
+        list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "ggml-cuda/(fattn|mmq)-disabled-stub\\.cu$")
         if (NOT GGML_CUDA_FA)
             list(FILTER GGML_SOURCES_CUDA EXCLUDE REGEX "ggml-cuda/fattn[^/]*\\.cu$")
             list(APPEND GGML_SOURCES_CUDA "ggml-cuda/fattn-disabled-stub.cu")
@@ -503,6 +506,9 @@ if (GGML_HIPBLAS)
 
     file(GLOB   GGML_SOURCES_ROCM "ggml-cuda/*.cu")
     list(APPEND GGML_SOURCES_ROCM "ggml-cuda.cu")
+    # the disabled stubs are appended conditionally below; the *.cu glob above
+    # would otherwise always pull them in and duplicate the real FA/MMQ symbols
+    list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX "ggml-cuda/(fattn|mmq)-disabled-stub\\.cu$")
     if (NOT GGML_CUDA_FA)
         list(FILTER GGML_SOURCES_ROCM EXCLUDE REGEX "ggml-cuda/fattn[^/]*\\.cu$")
         list(APPEND GGML_SOURCES_ROCM "ggml-cuda/fattn-disabled-stub.cu")
