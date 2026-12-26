@@ -113,6 +113,7 @@ endif()
 # ggml core
 set(GGML_SCHED_MAX_COPIES  "1" CACHE STRING "ggml: max input copies for pipeline parallelism")
 set(GGML_MAX_CONTEXTS       "" CACHE STRING "legacy: no live ggml_context limit; on Windows values >512 raise model-loader stdio limit")
+set(GGML_FORCE_SYNC         "" CACHE STRING "ggml-backend: control device copy synchronization")
 
 # 3rd party libs / backends
 option(GGML_ACCELERATE                      "ggml: enable Accelerate framework"               ON)
