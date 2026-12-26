@@ -1119,7 +1119,7 @@ static void llm_build_ring_store(
         size_t dst_step,
         int64_t trans_ne1 = 0,
         size_t trans_row_stride = 0) {
-    GGML_ASSERT(!parts.empty());
+    // empty parts (reserve/worst-case graph before the first find_slot): no store nodes
 
     const bool whole = parts.size() == 1 && parts[0].src_off == 0 && parts[0].n == (uint32_t) n_tokens;
 
@@ -1184,7 +1184,9 @@ void llm_build_context::llm_build_kv_store(
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
 
     const bool    ring      = kv.swa_ring && hparams.swa_layers[il];
-    GGML_ASSERT(!ring || !kv.ring_parts.empty());
+    // reserve (worst_case) graphs are built before any find_slot (kv.used == 0), so ring_parts
+    // is empty there; the ring store then expands to no nodes, which is fine for buffer sizing
+    GGML_ASSERT(!ring || !kv.ring_parts.empty() || kv.used == 0);
     const auto &  parts     = kv.ring_parts;
     const bool    multi     = ring;
     const int64_t kv_size_l = ring ? kv.size_swa : kv.size;
@@ -4822,7 +4824,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 GGML_ASSERT(kv_self.size - kv_self.n_reserved == cparams.n_ctx);
 
                 const bool    ring      = kv_self.swa_ring && hparams.swa_layers[il];
-                GGML_ASSERT(!ring || !kv_self.ring_parts.empty());
+                GGML_ASSERT(!ring || !kv_self.ring_parts.empty() || kv_self.used == 0);
                 const auto &  parts     = kv_self.ring_parts;
                 const bool    multi     = ring;
                 const int64_t kv_size_l = ring ? kv_self.size_swa : kv_self.size;
