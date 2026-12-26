@@ -263,6 +263,7 @@ llama_target_and_test(test-backend-ops.cpp ARGS -b CPU)
 
 llama_target_and_test(test-model-load-cancel.cpp  LABEL "model")
 llama_target_and_test(test-autorelease.cpp        LABEL "model")
+llama_target_and_test(test-hybrid-batch-order.cpp LABEL "model")
 
 # dummy executable - not installed
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
