@@ -189,7 +189,10 @@ target_link_libraries(llama PUBLIC ggml)
 
 if (WIN32)
     target_include_directories(llama PRIVATE ../nvapi)
-    target_link_directories(llama PRIVATE ../nvapi/amd64)
+    # PUBLIC so the -L path reaches executables linking static llama (the PRIVATE
+    # nvapi64 lib still propagates only as LINK_ONLY); with PRIVATE here, GNU ld
+    # fails with 'cannot find -lnvapi64' on mingw even though MSVC resolves it.
+    target_link_directories(llama PUBLIC ../nvapi/amd64)
     target_link_libraries(llama PRIVATE nvapi64)
 endif()
 
