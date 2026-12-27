@@ -93,6 +93,57 @@ static inline float32x4_t v_gelu(float32x4_t x, float32x4_t c1, float32x4_t c2) 
 
 #endif // __ARN_NEON
 
+#if defined(__SSE2__) || defined(_M_X64)
+// SSE2 version (AVX1-only CPUs): same limited routine as the NEON/AVX2 ones.
+// (_M_X64: MSVC x64 is SSE2-baseline but does not define __SSE2__.)
+#if defined(__FMA__)
+#define IQK_MADD128(x, y, z) _mm_fmadd_ps(x, y, z)
+#define IQK_NMADD128(x, y, z) _mm_fnmadd_ps(x, y, z)
+#else
+#define IQK_MADD128(x, y, z) _mm_add_ps(_mm_mul_ps(x, y), z)
+#define IQK_NMADD128(x, y, z) _mm_sub_ps(z, _mm_mul_ps(x, y))
+#endif
+static inline __m128 v_expf(__m128 x) {
+    const __m128 r = _mm_set1_ps(0x1.8p23f);
+    const __m128 z = IQK_MADD128(x, _mm_set1_ps(0x1.715476p+0f), r);
+    const __m128 n = _mm_sub_ps(z, r);
+    const __m128 b =
+        IQK_NMADD128(n, _mm_set1_ps(0x1.7f7d1cp-20f), IQK_NMADD128(n, _mm_set1_ps(0x1.62e4p-1f), x));
+    const __m128i e = _mm_slli_epi32(_mm_castps_si128(z), 23);
+    const __m128 k = _mm_castsi128_ps(_mm_add_epi32(e, _mm_castps_si128(_mm_set1_ps(1))));
+    const __m128i c =
+        _mm_castps_si128(_mm_cmpgt_ps(_mm_andnot_ps(_mm_set1_ps(-0.f), n), _mm_set1_ps(126)));
+    const __m128 u = _mm_mul_ps(b, b);
+    const __m128 j =
+        IQK_MADD128(IQK_MADD128(IQK_MADD128(_mm_set1_ps(0x1.0e4020p-7f), b, _mm_set1_ps(0x1.573e2ep-5f)), u,
+                        IQK_MADD128(_mm_set1_ps(0x1.555e66p-3f), b, _mm_set1_ps(0x1.fffdb6p-2f))),
+                u, _mm_mul_ps(_mm_set1_ps(0x1.ffffecp-1f), b));
+    if (!_mm_movemask_epi8(c))
+        return IQK_MADD128(j, k, k);
+    const __m128i g = _mm_and_si128(_mm_castps_si128(_mm_cmple_ps(n, _mm_setzero_ps())),
+                                    _mm_set1_epi32(0x82000000u));
+    const __m128 s1 = _mm_castsi128_ps(_mm_add_epi32(g, _mm_set1_epi32(0x7f000000u)));
+    const __m128 s2 = _mm_castsi128_ps(_mm_sub_epi32(e, g));
+    const __m128i d =
+        _mm_castps_si128(_mm_cmpgt_ps(_mm_andnot_ps(_mm_set1_ps(-0.f), n), _mm_set1_ps(192)));
+    return _mm_or_ps(
+        _mm_and_ps(_mm_castsi128_ps(d), _mm_mul_ps(s1, s1)),
+        _mm_andnot_ps(_mm_castsi128_ps(d),
+                      _mm_or_ps(_mm_and_ps(_mm_castsi128_ps(c), _mm_mul_ps(IQK_MADD128(s2, j, s2), s1)),
+                                _mm_andnot_ps(_mm_castsi128_ps(c), IQK_MADD128(k, j, k)))));
+}
+static inline __m128 v_silu(__m128 x) {
+    const __m128 one = _mm_set1_ps(1);
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 neg_x = _mm_sub_ps(zero, x);
+    const __m128 exp_neg_x = v_expf(neg_x);
+    const __m128 one_plus_exp_neg_x = _mm_add_ps(one, exp_neg_x);
+    return _mm_div_ps(x, one_plus_exp_neg_x);
+}
+#undef IQK_MADD128
+#undef IQK_NMADD128
+#endif // __SSE2__
+
 #if defined(__AVX512F__) && defined(_MSC_VER)
 #include <immintrin.h>
 
@@ -281,5 +332,32 @@ static inline __m256 v_clamp_max(__m256 x, __m256 max) {
 }
 
 #endif // __AVX2__
+
+// AVX without AVX2+FMA (e.g. AVX1-only Xeon E5 v1): 256-bit float expf via
+// 2x128, silu on top of it. The AVX2+FMA section above takes precedence.
+#if defined(__AVX__) && !(defined(__AVX2__) && defined(__FMA__))
+static inline __m256 v_expf(__m256 x) {
+    const __m128 lo = v_expf(_mm256_castps256_ps128(x));
+    const __m128 hi = v_expf(_mm256_extractf128_ps(x, 1));
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+}
+static inline __m256 v_silu(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1);
+    const __m256 zero  = _mm256_setzero_ps();
+    const __m256 neg_x = _mm256_sub_ps(zero, x);
+    const __m256 exp_neg_x = v_expf(neg_x);
+    const __m256 one_plus_exp_neg_x = _mm256_add_ps(one, exp_neg_x);
+    return _mm256_div_ps(x, one_plus_exp_neg_x);
+}
+#if !defined(__AVX2__)
+// iqk_common.h provides hsum_float_8 under __AVX2__; provide it here otherwise.
+static inline float hsum_float_8(__m256 x) {
+    const __m128 sum128 = _mm_add_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1));
+    const __m128 shuf = _mm_add_ps(sum128, _mm_movehl_ps(sum128, sum128));
+    const __m128 sums = _mm_add_ss(shuf, _mm_movehdup_ps(shuf));
+    return _mm_cvtss_f32(sums);
+}
+#endif
+#endif // __AVX__ && !(__AVX2__ && __FMA__)
 
 #endif // IQK_IMPLEMENT

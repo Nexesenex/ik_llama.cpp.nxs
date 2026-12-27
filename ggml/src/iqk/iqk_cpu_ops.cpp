@@ -12,7 +12,16 @@
 #include "ggml-common.h"
 #include "ggml-impl.h"
 
+// iqk_config.h (pulled in via iqk_cpu_ops.h) undefines IQK_IMPLEMENT on
+// non-AVX2 CPUs, which would gate out all of iqk_utils.h -- including the
+// SSE/AVX1 v_expf helpers this file uses on AVX1-only builds. The AVX2 /
+// AVX-512 sections inside iqk_utils.h stay individually guarded, so
+// redefining here is safe.
+#define IQK_IMPLEMENT
 #include "iqk_utils.h"
+#if !(defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
+#undef IQK_IMPLEMENT
+#endif
 #include "iqk_common.h"
 #include "ggml.h"
 
@@ -72,7 +81,17 @@ inline float32x4_t v_sigmoid(float32x4_t x) {
     return vdivq_f32(one, one_plus_exp_neg_x);
 }
 #endif
-#ifdef __AVX2__
+#if defined(__SSE2__) || defined(_M_X64)
+inline __m128 v_sigmoid(__m128 x) {
+    const __m128 one = _mm_set1_ps(1);
+    const __m128 zero  = _mm_setzero_ps();
+    const __m128 neg_x = _mm_sub_ps(zero, x);
+    const __m128 exp_neg_x = v_expf(neg_x);
+    const __m128 one_plus_exp_neg_x = _mm_add_ps(one, exp_neg_x);
+    return _mm_div_ps(one, one_plus_exp_neg_x);
+}
+#endif
+#if defined(__AVX__)
 inline __m256 v_sigmoid(__m256 x) {
     const __m256 one = _mm256_set1_ps(1);
     const __m256 zero  = _mm256_setzero_ps();
@@ -101,7 +120,7 @@ inline void biased_sigmoid(int n, const float * x, const float * bias, float * y
         _mm512_storeu_ps(z + i, v);
     }
 #endif
-#if defined __AVX2__ && defined __FMA__
+#if defined __AVX__
     for (; i + 7 < n; i += 8) {
         auto v = v_sigmoid(_mm256_loadu_ps(x + i));
         _mm256_storeu_ps(y + i, _mm256_add_ps(v, _mm256_loadu_ps(bias + i)));
@@ -128,7 +147,7 @@ inline void biased_sigmoid(int n, const float * x, const float * bias, float * y
         _mm512_storeu_ps(y + i, _mm512_add_ps(v, _mm512_loadu_ps(bias + i)));
     }
 #endif
-#if defined __AVX2__ && defined __FMA__
+#if defined __AVX__
     for (; i + 7 < n; i += 8) {
         auto v = v_sigmoid(_mm256_loadu_ps(x + i));
         _mm256_storeu_ps(y + i, _mm256_add_ps(v, _mm256_loadu_ps(bias + i)));
@@ -664,7 +683,7 @@ void iqk_hadamard(struct ggml_tensor * dst, int ith, int nth) {
 namespace {
 float iqk_exp_with_thresh_impl(int n, float * logits, float max, float min) {
     float sum = 0;
-#ifdef __AVX2__
+#if defined(__AVX__)
     auto vmax = _mm256_set1_ps(max);
     auto vmin = _mm256_set1_ps(min);
     auto vsum = _mm256_setzero_ps();
@@ -708,7 +727,7 @@ float iqk_exp_with_thresh(int n, float * logits, float max, float min) {
 }
 
 int iqk_argmax(int n, const float * x) {
-#ifdef __AVX2__
+#if defined(__AVX__)
     int i = 0, best = 0;
     constexpr int k_block = 1024;
     for (; i + k_block <= n; i += k_block) {
@@ -739,7 +758,7 @@ bool iqk_ssm_conv4([[maybe_unused]] int nr, [[maybe_unused]] int nc, [[maybe_unu
         [[maybe_unused]] uint64_t nb01, [[maybe_unused]] uint64_t nb10, [[maybe_unused]] uint64_t nb11, [[maybe_unused]] uint64_t nb21,
         [[maybe_unused]] const float * x0_in, [[maybe_unused]] const float * s0_in, [[maybe_unused]] const float * c_in,
         [[maybe_unused]] float * dst, [[maybe_unused]] float * dst_silu, [[maybe_unused]] int ith, [[maybe_unused]] int nth) {
-#if defined __AVX2__
+#if defined __AVX__
     if (nt <= 32 || nc != 4 || nr%16 != 0) {
         return false;
     }
@@ -782,8 +801,13 @@ bool iqk_ssm_conv4([[maybe_unused]] int nr, [[maybe_unused]] int nc, [[maybe_unu
             __m256 sum2 = _mm256_setzero_ps();
             for (int k = 0; k < 4; ++k) {
                 int ii = (idx + k) & 3;
+#if defined(__FMA__)
                 sum1 = _mm256_fmadd_ps(vs[ii+0], vc[k+0], sum1);
                 sum2 = _mm256_fmadd_ps(vs[ii+4], vc[k+4], sum2);
+#else
+                sum1 = _mm256_add_ps(_mm256_mul_ps(vs[ii+0], vc[k+0]), sum1);
+                sum2 = _mm256_add_ps(_mm256_mul_ps(vs[ii+4], vc[k+4]), sum2);
+#endif
             }
 #if defined __AVX512F__ && defined __AVX512DQ__
             if (dst_silu) {
@@ -979,11 +1003,15 @@ namespace {
 inline float sum_row_squared(int ncols, const float * x) {
     float sum = 0;
     int i = 0;
-#ifdef __AVX2__
+#if defined(__AVX__)
     auto vsum = _mm256_setzero_ps();
     for (; i < ncols - 7; i += 8) {
         auto vx = _mm256_loadu_ps(x + i);
+#if defined(__FMA__)
         vsum = _mm256_fmadd_ps(vx, vx, vsum);
+#else
+        vsum = _mm256_add_ps(_mm256_mul_ps(vx, vx), vsum);
+#endif
     }
     sum = hsum_float_8(vsum);
 #endif
@@ -1009,7 +1037,7 @@ inline float sum_row_squared(int ncols, const ggml_bf16_t * x) {
 }
 inline void rms_rms_add(int ncols, float scale1, float scale2, const float * x1, const float * x2, const float * c1, const float * c2, float * dst) {
     int j = 0;
-#ifdef __AVX2__
+#if defined(__AVX__)
     auto vs1 = _mm256_set1_ps(scale1);
     auto vs2 = _mm256_set1_ps(scale2);
     for (; j < ncols - 7; j += 8) {
@@ -1178,7 +1206,7 @@ void iqk_blend(struct ggml_tensor * dst, int ith, int nth) {
 namespace {
 inline void iqk_add_f16(int n, const ggml_half * x, ggml_half * y) {
     int i = 0;
-#if defined __AVX2__ && defined __F16C__
+#if defined __AVX__ && defined __F16C__
     for ( ; i + 7 < n; i += 8) {
         auto vx32 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x + i)));
         auto vy32 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(y + i)));
@@ -1297,7 +1325,7 @@ inline void iqk_scaled_sigmoid(int n, const float * x, float * y, float s_before
         }
     }
 #endif
-#ifdef __AVX2__
+#if defined(__AVX__)
     {
         auto vsb = _mm256_set1_ps(-s_before);
         auto vsa = _mm256_set1_ps(s_after);
@@ -1362,7 +1390,7 @@ bool iqk_op_scale_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
 }
 
 namespace {
-#ifdef __AVX2__
+#if defined(__AVX__)
 inline void multi_add_unary_64(int ne0, int nsum, const float * gate, const float * up, float * dst, float scale) {
     __m256 acc[8] = {};
     auto one  = _mm256_set1_ps(1.0f);
@@ -1447,7 +1475,7 @@ void iqk_op_multiadd_unary_scale(struct ggml_tensor * dst, int ith, int nth) {
 namespace {
 inline void compute_inkling2_control(int n, float * y, const float * x0l, const float * x1l, const float * x0r, const float * x1r) {
     int i = 0;
-#ifdef __AVX2__
+#if defined(__AVX__)
     auto two = _mm256_set1_ps(2.0f);
     auto one = _mm256_set1_ps(1.0f);
     //for (; i < n; i += 8) {
