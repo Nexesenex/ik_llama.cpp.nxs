@@ -12248,7 +12248,7 @@ void vec_dot_iq4_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
         return;
     }
 #endif
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_USE_IQK_MULMAT || (!defined(__AVX2__) && !defined(__ARM_FEATURE_DOTPROD__))
     std::vector<float> a(n);
     dequantize_row_iq4_kt((const block_iq4_kt *)vx, a.data(), n);
     const float * y = (const float *)vy;

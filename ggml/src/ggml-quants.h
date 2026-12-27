@@ -101,7 +101,7 @@ void dequantize_row_iq4_xs (const block_iq4_xs  * GGML_RESTRICT x, float * GGML_
 void dequantize_row_iq3_s  (const block_iq3_s   * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 void dequantize_row_iq1_bn (const block_iq1_bn  * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 
-#if GGML_USE_IQK_MULMAT
+#if GGML_USE_IQK_MULMAT && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
 #ifdef __AVX2__
 #define GGML_Q8_0_VEC_DOT_TYPE GGML_TYPE_Q8_2_X4
 #else
@@ -111,7 +111,7 @@ void dequantize_row_iq1_bn (const block_iq1_bn  * GGML_RESTRICT x, float * GGML_
 #define GGML_Q8_0_VEC_DOT_TYPE GGML_TYPE_Q8_0
 #endif
 
-#if GGML_USE_IQK_MULMAT
+#if GGML_USE_IQK_MULMAT && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
 #define GGML_Q8_1_VEC_DOT_TYPE GGML_TYPE_Q8_2_X4
 #else
 #define GGML_Q8_1_VEC_DOT_TYPE GGML_TYPE_Q8_1

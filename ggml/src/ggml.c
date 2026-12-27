@@ -715,7 +715,19 @@ static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float *
 static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t * restrict x, size_t bx, ggml_fp16_t * restrict y, size_t by, int nrc);
 static void ggml_vec_dot_bf16(int n, float * restrict s, size_t bs, const ggml_bf16_t * restrict x, size_t bx, const ggml_bf16_t * restrict y, size_t by, int nrc);
 
-#if !GGML_USE_IQK_MULMAT
+// IQK kernels exist only with GGML_IQK_MUL_MAT on an AVX2 (or ARM dotprod)
+// CPU, mirroring IQK_IMPLEMENT in iqk/iqk_config.h. A default ON build on an
+// AVX1-only CPU otherwise reaches aborting stubs / fused ops with no
+// compute path; capable == 0 selects the unfused fallbacks instead. Defined
+// before the type traits so trait vec_dot/vec_dot_type selection below can
+// key on capability rather than on GGML_USE_IQK_MULMAT alone.
+#if defined(GGML_USE_IQK_MULMAT) && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
+#define GGML_IQK_CAPABLE 1
+#else
+#define GGML_IQK_CAPABLE 0
+#endif
+
+#if !GGML_IQK_CAPABLE
 #define GGML_DEQUANT_DOT(name, TYPE) \
 static void vec_dot_deq_##name(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) { \
     GGML_UNUSED(bs); GGML_UNUSED(bx); GGML_UNUSED(by); GGML_ASSERT(nrc == 1); \
@@ -906,7 +918,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_q6_0,
         .from_float               = quantize_row_q6_0,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q6_0_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_q6_0,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1035,7 +1047,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q4_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q4_K_ref,
         .vec_dot                  = ggml_vec_dot_q4_K_q8_K,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -1065,7 +1077,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q5_K_ref,
         .vec_dot                  = ggml_vec_dot_q5_K_q8_K,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -1095,7 +1107,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q6_K,
         .from_float_ref           = (ggml_from_float_t) quantize_row_q6_K_ref,
         .vec_dot                  = ggml_vec_dot_q6_K_q8_K,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #ifdef __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -1429,7 +1441,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mxfp4,
         .from_float               = quantize_row_mxfp4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp4_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_mxfp4,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1482,7 +1494,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_nvfp4_ks,
         .from_float_ref           = (ggml_from_float_t)quantize_row_nvfp4_ks_ref,
         .vec_dot                  = vec_dot_nvfp4_ks_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -1532,7 +1544,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq4_ks_r16,
         .from_float               = quantize_row_iq4_ks_r16,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_ks_r16_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq4_ks_r16,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1845,7 +1857,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq1_kt,
         .from_float               = quantize_row_iq1_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq1_kt_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq1_kt,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1869,7 +1881,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq2_kt,
         .from_float               = quantize_row_iq2_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq2_kt_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq2_kt,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1893,7 +1905,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq3_kt,
         .from_float               = quantize_row_iq3_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_kt_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq3_kt,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -1923,7 +1935,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_iq4_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_kt_ref,
         .vec_dot                  = vec_dot_iq4_kt_q8_k,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot_type             = GGML_TYPE_F32,
 #else
 #ifdef HAVE_FANCY_SIMD
@@ -2116,7 +2128,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq3_k,
         .from_float               = quantize_row_iq3_k,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_k_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq3_k,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -2229,7 +2241,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq6_k,
         .from_float               = quantize_row_iq6_k,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq6_k_ref,
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
         .vec_dot                  = vec_dot_deq_iq6_k,
         .vec_dot_type             = GGML_TYPE_F32,
 #else
@@ -2248,7 +2260,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_iq4_nl_r4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_nl_r4_ref,
         .vec_dot                  = vec_dot_iq4_nl_r4_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -2282,7 +2294,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q4_0_r8,
         .from_float_ref           = (ggml_from_float_t)quantize_row_q4_0_r8_ref,
         .vec_dot                  = vec_dot_q4_0_r8_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -2303,7 +2315,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q2_0_r8,
         .from_float_ref           = (ggml_from_float_t)quantize_row_q2_0_r8_ref,
         .vec_dot                  = vec_dot_q2_0_r8_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -2324,7 +2336,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q8_0_r8,
         .from_float_ref           = (ggml_from_float_t)quantize_row_q8_0_r8_ref,
         .vec_dot                  = vec_dot_q8_0_r8_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -2345,7 +2357,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q5_0_r4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_q5_0_r4_ref,
         .vec_dot                  = vec_dot_q5_0_r4_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -2366,7 +2378,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q6_0_r4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_q6_0_r4_ref,
         .vec_dot                  = vec_dot_q6_0_r4_q8_0,
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
@@ -9191,15 +9203,7 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
-// IQK kernels exist only with GGML_IQK_MUL_MAT on an AVX2 (or ARM dotprod)
-// CPU, mirroring IQK_IMPLEMENT in iqk/iqk_config.h. A default ON build on an
-// AVX1-only CPU otherwise reaches aborting stubs / fused ops with no
-// compute path; capable == 0 selects the unfused fallbacks instead.
-#if defined(GGML_USE_IQK_MULMAT) && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
-#define GGML_IQK_CAPABLE 1
-#else
-#define GGML_IQK_CAPABLE 0
-#endif
+// GGML_IQK_CAPABLE is defined above (before the type traits); see there.
 
 #if !GGML_IQK_CAPABLE
 // Without IQK the fused MOE_FUSED_UP_GATE op has no compute path, so
