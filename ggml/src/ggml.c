@@ -732,6 +732,10 @@ GGML_DEQUANT_DOT(q6_0, GGML_TYPE_Q6_0)
 GGML_DEQUANT_DOT(iq3_k, GGML_TYPE_IQ3_K)
 GGML_DEQUANT_DOT(iq5_ks, GGML_TYPE_IQ5_KS)
 GGML_DEQUANT_DOT(iq6_k, GGML_TYPE_IQ6_K)
+GGML_DEQUANT_DOT(mxfp4, GGML_TYPE_MXFP4)
+GGML_DEQUANT_DOT(iq1_kt, GGML_TYPE_IQ1_KT)
+GGML_DEQUANT_DOT(iq2_kt, GGML_TYPE_IQ2_KT)
+GGML_DEQUANT_DOT(iq3_kt, GGML_TYPE_IQ3_KT)
 static void vec_dot_deq_iq4_ks_r16(int n, float * s, size_t bs, const void * vx, size_t bx, const void * vy, size_t by, int nrc) {
     GGML_UNUSED(n); GGML_UNUSED(s); GGML_UNUSED(bs); GGML_UNUSED(vx); GGML_UNUSED(bx); GGML_UNUSED(vy); GGML_UNUSED(by); GGML_UNUSED(nrc);
     GGML_ABORT("iq4_ks_r16 matmul is not supported without IQK (AVX2)");
@@ -1428,11 +1432,16 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_mxfp4,
         .from_float               = quantize_row_mxfp4,
         .from_float_ref           = (ggml_from_float_t)quantize_row_mxfp4_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_mxfp4,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_mxfp4_q8_0_x4,
 #if defined __AVX2__
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 0,
@@ -1844,6 +1853,10 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq1_kt,
         .from_float               = quantize_row_iq1_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq1_kt_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq1_kt,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq1_kt_q8_k,
 #ifdef HAVE_FANCY_SIMD
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -1851,6 +1864,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 4,
@@ -1863,6 +1877,10 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq2_kt,
         .from_float               = quantize_row_iq2_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq2_kt_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq2_kt,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq2_kt_q8_k,
 #ifdef HAVE_FANCY_SIMD
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -1870,6 +1888,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
         .nrows                    = 1,
         .row_meta_size            = 4,
@@ -1882,6 +1901,10 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq3_kt,
         .from_float               = quantize_row_iq3_kt,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq3_kt_ref,
+#if !GGML_USE_IQK_MULMAT
+        .vec_dot                  = vec_dot_deq_iq3_kt,
+        .vec_dot_type             = GGML_TYPE_F32,
+#else
         .vec_dot                  = vec_dot_iq3_kt_q8_k,
 #ifdef HAVE_FANCY_SIMD
         .vec_dot_type             = GGML_TYPE_Q8_K,
@@ -1889,6 +1912,7 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_2_X4,
 #else
         .vec_dot_type             = GGML_TYPE_Q8_0_X4,
+#endif
 #endif
 //#ifdef __ARM_NEON
 //        .vec_dot_type             = GGML_TYPE_F16,
@@ -9032,7 +9056,17 @@ struct ggml_tensor * ggml_mul_mat_id(
     return result;
 }
 
-#if !GGML_USE_IQK_MULMAT
+// IQK kernels exist only with GGML_IQK_MUL_MAT on an AVX2 (or ARM dotprod)
+// CPU, mirroring IQK_IMPLEMENT in iqk/iqk_config.h. A default ON build on an
+// AVX1-only CPU otherwise reaches aborting stubs / fused ops with no
+// compute path; capable == 0 selects the unfused fallbacks instead.
+#if defined(GGML_USE_IQK_MULMAT) && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
+#define GGML_IQK_CAPABLE 1
+#else
+#define GGML_IQK_CAPABLE 0
+#endif
+
+#if !GGML_IQK_CAPABLE
 // Without IQK the fused MOE_FUSED_UP_GATE op has no compute path, so
 // ggml_moe_up_gate / ggml_moe_up_gate_ext express the same computation with
 // mul_mat_id + add_id + fused_mul_unary instead.
@@ -9092,7 +9126,7 @@ struct ggml_tensor * ggml_moe_up_gate(
         struct ggml_tensor * result_gate = ggml_mul_mat_id(ctx, as_gate, b, ids);
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
     return ggml_moe_up_gate_fallback(ctx, as_up, as_gate, b, ids, NULL, NULL, op);
 #endif
     GGML_ASSERT(!ggml_is_transposed(as_up));
@@ -9161,7 +9195,7 @@ struct ggml_tensor * ggml_moe_up_gate_ext(
         }
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
     return ggml_moe_up_gate_fallback(ctx, as_up, as_gate, b, ids, as_up_b, as_gate_b, op);
 #endif
 
@@ -9226,7 +9260,7 @@ struct ggml_tensor * ggml_fused_up_gate(
         struct ggml_tensor * result_gate = ggml_mul_mat(ctx, gate, b);
         return ggml_fused_mul_unary(ctx, result_gate, result_up, op);
     }
-#if !GGML_USE_IQK_MULMAT
+#if !GGML_IQK_CAPABLE
     // FUSED_UP_GATE has no compute path without IQK; always use the unfused fallback.
     {
         struct ggml_tensor * result_up   = ggml_mul_mat(ctx, up,   b);
@@ -30033,7 +30067,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_MOE_FUSED_UP_GATE:
             {
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
                 ggml_compute_forward_mul_mat_id_up_gate(params, tensor);
 #else
                 // never emitted by the graph builders in this configuration
@@ -30042,7 +30076,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_FUSED_UP_GATE:
             {
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
                 ggml_compute_forward_mul_mat_up_gate(params, tensor);
 #else
                 // never emitted by the graph builders in this configuration
@@ -30146,7 +30180,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_SOFT_MAX:
             {
-    #if GGML_USE_IQK_MULMAT
+    #if GGML_IQK_CAPABLE
             if (fusion && i + 4 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_RESHAPE  &&
                     cgraph->nodes[i+2]->op == GGML_OP_ARGSORT  &&
@@ -30349,7 +30383,7 @@ static int ggml_compute_forward(struct ggml_compute_params * params, struct ggml
             } break;
         case GGML_OP_INDEXER_TOPK:
             {
-#if GGML_USE_IQK_MULMAT
+#if GGML_IQK_CAPABLE
                 if (!iqk_indexer_topk(tensor, params->wdata, (barrier_t)ggml_barrier, (void *)params->shared, params->ith, params->nth)) {
                     GGML_ABORT("Fatal error");
                 }
@@ -35965,11 +35999,7 @@ int ggml_cpu_has_avx_vnni(void) {
 }
 
 int ggml_cpu_has_iqk(void) {
-#if GGML_USE_IQK_MULMAT
-    return 1;
-#else
-    return 0;
-#endif
+    return GGML_IQK_CAPABLE;
 }
 
 int ggml_cpu_has_avx2(void) {

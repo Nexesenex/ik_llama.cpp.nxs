@@ -3405,15 +3405,15 @@ bool iqk_indexer_topk(struct ggml_tensor * dst, void * work_buffer, barrier_t ba
 #include "ggml-impl.h"
 #include "iqk_mul_mat.h"
 
-// These stubs abort unconditionally, but they implement interfaces that do
-// return on supported CPUs, so the noreturn suggestion does not apply.
+// These stubs return false (except the void iqk_topk_moe, guarded at its
+// call sites by GGML_IQK_CAPABLE) so callers fall back to generic kernels
+// on CPUs without IQK support (e.g. AVX1-only) instead of aborting.
 #if defined __GNUC__
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsuggest-attribute=noreturn"
 #endif
 
 extern "C" IQK_API bool iqk_mul_mat(long, long, long, int, const void *, long, int, const void *, long, float *, long, int, int) {
-    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
 
@@ -3423,22 +3423,20 @@ extern "C" IQK_API bool iqk_mul_mat_4d(long /*Nx*/, long /*Ny*/, long /*ne00*/,
         int /*typeA*/, const void * /*A*/, long /*strideA*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
         float * /*C*/, long /*stride_C*/, int /*ith*/, int /*nth*/, const iqk_exact_cols * /*aec*/) {
-    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
 
 extern "C" IQK_API bool iqk_mul_mat_moe(long, long, long, int, int, const void *, long, int, const void *, long, float *, long, long,
         const void *, int, int) {
-    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
 
 extern "C" IQK_API bool iqk_moe_fused_up_gate(long /*Nx*/, long /*Ny*/, long /*ne00*/, int /*ne11*/, int /*unary_op*/,
         int /*typeA*/, const void * /*Aup*/, const void * /*Agate*/, long /*strideA*/,
         int /*typeB*/, const void * /*B*/, long /*strideB*/,
+        const char * /*up_b*/, const char * /*gate_b*/,
         float * /*C*/, long /*nb1*/, long /*nb2*/, const void * /*vrow_mapping*/, float,
         float, float, int /*ith*/, int /*nth*/, const iqk_exact_cols *, const iqk_exact_cols *) {
-    GGML_ABORT("Unsupported CPU. You may need to manually set compilation flags\n");
     return false;
 }
 

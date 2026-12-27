@@ -924,7 +924,7 @@ GGML_CALL static bool ggml_backend_cpu_supports_op(ggml_backend_t backend, const
             return true;
             //return op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == ggml_internal_get_type_traits(op->src[0]->type).vec_dot_type;
         case GGML_OP_INDEXER_TOPK:
-#ifdef GGML_USE_IQK_MULMAT
+#if defined(GGML_USE_IQK_MULMAT) && (defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
             return true;
 #else
             return false;

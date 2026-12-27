@@ -1493,8 +1493,15 @@ void vec_dot_iq2_k_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx,
         return;
     }
 #endif
-
-    GGML_ABORT("not implemented");
+    // No IQK kernel (e.g. AVX1-only): dequantize both sides and dot in F32.
+    {
+        std::vector<float> a(n), b(n);
+        dequantize_row_iq2_k((const block_iq2_k *)vx, a.data(), n);
+        dequantize_row_q8_K((const block_q8_K *)vy, b.data(), n);
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+        *s = sum;
+    }
 
 }
 
@@ -2389,6 +2396,15 @@ void vec_dot_iq2_kl_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
         return;
     }
 #endif
+    // No IQK kernel (e.g. AVX1-only): dequantize both sides and dot in F32.
+    {
+        std::vector<float> a(n), b(n);
+        dequantize_row_iq2_kl((const block_iq2_kl *)vx, a.data(), n);
+        dequantize_row_q8_K((const block_q8_K *)vy, b.data(), n);
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+        *s = sum;
+    }
 }
 
 #ifdef __AVX2__
@@ -4996,6 +5012,7 @@ void  vec_dot_mxfp4_q8_0_x4(int n, float * s, size_t bs, const void * vx, size_t
     //    //sumf += d * y[ibl].d * sumi;
     //}
     //*s = sumf;
+    GGML_ABORT("vec_dot_mxfp4_q8_0_x4 requires IQK; without it use the dequantizing fallback in ggml.c");
 }
 
 void quantize_row_mxfp4_r8_ref(const float * x, block_mxfp4_r8 * y, int64_t k) {
@@ -6146,6 +6163,15 @@ void vec_dot_iq4_kss_q8_k(int n, float * s, size_t bs, const void * vx, size_t b
     GGML_UNUSED(bs);
     GGML_UNUSED(bx);
     GGML_UNUSED(by);
+    // No IQK kernel (e.g. AVX1-only): dequantize both sides and dot in F32.
+    {
+        std::vector<float> a(n), b(n);
+        dequantize_row_iq4_kss((const block_iq4_kss *)vx, a.data(), n);
+        dequantize_row_q8_K((const block_q8_K *)vy, b.data(), n);
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+        *s = sum;
+    }
 }
 
 //
@@ -9753,6 +9779,15 @@ void vec_dot_q8_KV_q8_KV(int n, float * s, size_t bs, const void * vx, size_t bx
     GGML_UNUSED(bs);
     GGML_UNUSED(bx);
     GGML_UNUSED(by);
+    // No IQK kernel (e.g. AVX1-only): dequantize both sides and dot in F32.
+    {
+        std::vector<float> a(n), b(n);
+        dequantize_row_q8_KV(vx, a.data(), n);
+        dequantize_row_q8_KV(vy, b.data(), n);
+        float sum = 0;
+        for (int i = 0; i < n; ++i) sum += a[i] * b[i];
+        *s = sum;
+    }
 }
 
 
@@ -9881,6 +9916,10 @@ const Repack * get_repack_info(ggml_type type) {
 }
 
 int iqk_repacked_type(const struct ggml_tensor * tensor) {
+#if !defined(GGML_USE_IQK_MULMAT) || (!defined(__AVX2__) && !defined(__ARM_FEATURE_DOTPROD__))
+    // Repacked types have no vec_dot without IQK kernels; never create them.
+    return (int)tensor->type;
+#endif
     if (!ggml_is_contiguous(tensor)) return (int)tensor->type;
     if (is_forbidden_tensor(tensor->name)) return (int)tensor->type;
     auto rptr = get_repack_info(tensor->type);
@@ -9889,6 +9928,10 @@ int iqk_repacked_type(const struct ggml_tensor * tensor) {
 }
 
 void iqk_repack_tensor(struct ggml_tensor * tensor) {
+#if !defined(GGML_USE_IQK_MULMAT) || (!defined(__AVX2__) && !defined(__ARM_FEATURE_DOTPROD__))
+    // Repacked types have no vec_dot without IQK kernels; never create them.
+    return;
+#endif
     constexpr int kChunk = 8;
     if (!tensor) return;
     if (!ggml_is_contiguous(tensor)) return;
@@ -11081,6 +11124,7 @@ void vec_dot_iq1_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
         return;
     }
 #endif
+    GGML_ABORT("vec_dot_iq1_kt_q8_k requires IQK; without it use the dequantizing fallback in ggml.c");
 
 }
 
@@ -11525,6 +11569,7 @@ void vec_dot_iq2_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
         return;
     }
 #endif
+    GGML_ABORT("vec_dot_iq2_kt_q8_k requires IQK; without it use the dequantizing fallback in ggml.c");
 
 }
 
@@ -11825,6 +11870,7 @@ void vec_dot_iq3_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
         return;
     }
 #endif
+    GGML_ABORT("vec_dot_iq3_kt_q8_k requires IQK; without it use the dequantizing fallback in ggml.c");
 
 }
 
