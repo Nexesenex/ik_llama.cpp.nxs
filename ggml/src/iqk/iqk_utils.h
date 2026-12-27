@@ -357,6 +357,27 @@ static inline float hsum_float_8(__m256 x) {
     const __m128 sums = _mm_add_ss(shuf, _mm_movehdup_ps(shuf));
     return _mm_cvtss_f32(sums);
 }
+// iqk_common.h provides the __m256 helpers below under __AVX2__; the bodies
+// only need AVX (extractf128 + 128-bit ops), so provide them here otherwise.
+static inline float hmax_float_4(__m128 x) {
+    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
+    x = _mm_max_ss(x, _mm_movehdup_ps(x));
+    return _mm_cvtss_f32(x);
+}
+static inline float hmax_float_8(__m256 x) {
+    return hmax_float_4(_mm_max_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x)));
+}
+static inline float hmax_f32_8(__m256 x) { return hmax_float_8(x); }
+static inline int hsum_i32_4(const __m128i a) {
+    const __m128i hi64 = _mm_unpackhi_epi64(a, a);
+    const __m128i sum64 = _mm_add_epi32(hi64, a);
+    const __m128i hi32 = _mm_shuffle_epi32(sum64, _MM_SHUFFLE(2, 3, 0, 1));
+    return _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32));
+}
+static inline int hsum_i32_8(const __m256i a) {
+    const __m128i sum128 = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extractf128_si256(a, 1));
+    return hsum_i32_4(sum128);
+}
 #endif
 #endif // __AVX__ && !(__AVX2__ && __FMA__)
 

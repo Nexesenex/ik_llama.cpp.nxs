@@ -465,6 +465,23 @@ void ggml_bf16_to_fp32_row(const ggml_bf16_t * x, float * y, int64_t n) {
                                          (const __m128i *)(x + i))),
                                  16)));
     }
+#elif defined(__AVX__)
+    for (; i + 8 <= n; i += 8) {
+        _mm_storeu_ps(y + i,
+                      _mm_castsi128_ps(
+                          _mm_slli_epi32(
+                              _mm_cvtepu16_epi32(
+                                  _mm_loadl_epi64(
+                                      (const __m128i *)(x + i))),
+                              16)));
+        _mm_storeu_ps(y + i + 4,
+                      _mm_castsi128_ps(
+                          _mm_slli_epi32(
+                              _mm_cvtepu16_epi32(
+                                  _mm_loadl_epi64(
+                                      (const __m128i *)(x + i + 4))),
+                              16)));
+    }
 #endif
     for (; i < n; i++) {
         y[i] = GGML_BF16_TO_FP32(x[i]);
@@ -487,6 +504,18 @@ void ggml_fp32_to_bf16_row(const float * x, ggml_bf16_t * y, int64_t n) {
             m512i(_mm512_cvtne2ps_pbh(_mm512_loadu_ps(x + i + 16),
                                 _mm512_loadu_ps(x + i))));
   }
+#elif defined(__AVX__)
+    // Bit-identical to ggml_compute_fp32_to_bf16: RNE via
+    // bits + 0x7fff + ((bits >> 16) & 1), NaN -> (bits >> 16) | 64.
+    for (; i + 4 <= n; i += 4) {
+        const __m128i bits = _mm_castps_si128(_mm_loadu_ps(x + i));
+        const __m128i lsb = _mm_and_si128(_mm_srli_epi32(bits, 16), _mm_set1_epi32(1));
+        const __m128i rounded = _mm_srli_epi32(_mm_add_epi32(bits, _mm_add_epi32(_mm_set1_epi32(0x7fff), lsb)), 16);
+        const __m128i is_nan = _mm_cmpgt_epi32(_mm_and_si128(bits, _mm_set1_epi32(0x7fffffff)), _mm_set1_epi32(0x7f800000));
+        const __m128i nan_bits = _mm_or_si128(_mm_srli_epi32(bits, 16), _mm_set1_epi32(64));
+        const __m128i res = _mm_or_si128(_mm_andnot_si128(is_nan, rounded), _mm_and_si128(is_nan, nan_bits));
+        _mm_storel_epi64((__m128i *)(y + i), _mm_packus_epi32(res, res));
+    }
 #endif
     for (; i < n; i++) {
         y[i] = GGML_FP32_TO_BF16(x[i]);
@@ -3604,6 +3633,21 @@ static void ggml_vec_dot_bf16(int n, float * restrict s, size_t bs, const ggml_b
     g = _mm_add_ss(g, _mm_movehdup_ps(g));
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
+#undef LOAD
+#elif defined(__AVX__)
+#define LOAD(p) _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)(p))), 16))
+    __m128 c1 = _mm_setzero_ps();
+    __m128 c2 = _mm_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        c1 = _mm_add_ps(_mm_mul_ps(LOAD(x + i), LOAD(y + i)), c1);
+        c2 = _mm_add_ps(_mm_mul_ps(LOAD(x + i + 4), LOAD(y + i + 4)), c2);
+    }
+    {
+        __m128 g = _mm_add_ps(c1, c2);
+        g = _mm_add_ps(g, _mm_movehl_ps(g, g));
+        g = _mm_add_ss(g, _mm_movehdup_ps(g));
+        sumf += (ggml_float)_mm_cvtss_f32(g);
+    }
 #undef LOAD
 #endif
 

@@ -16,6 +16,17 @@
 
 #include "iqk_gemm_ktquants.h"
 
+// iqk_config.h (pulled in above) undefines IQK_IMPLEMENT on non-AVX2 CPUs,
+// which would gate out all of iqk_utils.h -- including the SSE/AVX1 helpers
+// (hmax_f32_8, hsum_i32_8) the AVX1 activation-quantizer branches below use.
+// The AVX2 / AVX-512 sections inside iqk_utils.h stay individually guarded,
+// so redefining here is safe (same pattern as iqk_cpu_ops.cpp).
+#define IQK_IMPLEMENT
+#include "iqk_utils.h"
+#if !(defined(__AVX2__) || defined(__ARM_FEATURE_DOTPROD__))
+#undef IQK_IMPLEMENT
+#endif
+
 #include <vector>
 #include <deque>
 #include <utility>
@@ -4559,10 +4570,12 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
     [[maybe_unused]] const int nbtail = nb32 - 8*nb;
     //printf("Quantizing row with k = %ld, nb = %d, nbtail = %d\n", k, nb, nbtail);
     block_q8_K * y = (block_q8_K *)vy;
-#ifdef __AVX2__
+#if defined(__AVX2__) || defined(__AVX__)
     const __m256 signBit = _mm256_set1_ps(-0.0f);
+#ifdef __AVX2__
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    auto quantize_block_32 = [&perm] (__m256 mul, const float * x, int8_t * q8, int16_t & sum1, int16_t & sum2) {
+#endif
+    auto quantize_block_32 = [&](__m256 mul, const float * x, int8_t * q8, int16_t & sum1, int16_t & sum2) {
         __m256 v0 = _mm256_mul_ps(mul, _mm256_loadu_ps(x +  0));
         __m256 v1 = _mm256_mul_ps(mul, _mm256_loadu_ps(x +  8));
         __m256 v2 = _mm256_mul_ps(mul, _mm256_loadu_ps(x + 16));
@@ -4575,6 +4588,7 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
         __m256i i1 = _mm256_cvtps_epi32(v1);
         __m256i i2 = _mm256_cvtps_epi32(v2);
         __m256i i3 = _mm256_cvtps_epi32(v3);
+#ifdef __AVX2__
         sum1 = hsum_i32_8(_mm256_add_epi32(i0, i1));
         sum2 = hsum_i32_8(_mm256_add_epi32(i2, i3));
         i0 = _mm256_packs_epi32(i0, i1);
@@ -4582,6 +4596,31 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
         i0 = _mm256_packs_epi16(i0, i2);
         i0 = _mm256_permutevar8x32_epi32(i0, perm);
         _mm256_storeu_si256((__m256i *)q8, i0);
+#else
+        // AVX1: no 256-bit integer ops; split into 128-bit halves, sum with
+        // 128-bit adds and pack with SSE2 (pattern from quantize_row_q8_0
+        // in ggml-quants.c). i0/i1 hold elements 0..15, i2/i3 hold 16..31.
+        {
+            __m128i ni0 = _mm256_castsi256_si128(i0);
+            __m128i ni1 = _mm256_extractf128_si256(i0, 1);
+            __m128i ni2 = _mm256_castsi256_si128(i1);
+            __m128i ni3 = _mm256_extractf128_si256(i1, 1);
+            __m128i ni4 = _mm256_castsi256_si128(i2);
+            __m128i ni5 = _mm256_extractf128_si256(i2, 1);
+            __m128i ni6 = _mm256_castsi256_si128(i3);
+            __m128i ni7 = _mm256_extractf128_si256(i3, 1);
+            sum1 = hsum_i32_4(_mm_add_epi32(_mm_add_epi32(ni0, ni1), _mm_add_epi32(ni2, ni3)));
+            sum2 = hsum_i32_4(_mm_add_epi32(_mm_add_epi32(ni4, ni5), _mm_add_epi32(ni6, ni7)));
+            ni0 = _mm_packs_epi32(ni0, ni1);
+            ni2 = _mm_packs_epi32(ni2, ni3);
+            ni4 = _mm_packs_epi32(ni4, ni5);
+            ni6 = _mm_packs_epi32(ni6, ni7);
+            ni0 = _mm_packs_epi16(ni0, ni2);
+            ni4 = _mm_packs_epi16(ni4, ni6);
+            _mm_storeu_si128((__m128i *)(q8 +  0), ni0);
+            _mm_storeu_si128((__m128i *)(q8 + 16), ni4);
+        }
+#endif
     };
     for (int i = 0; i < nb; i++) {
         const float * xb = x + i*QK_K;
@@ -4700,6 +4739,54 @@ void iqk_quantize_row_q8_K_T(const float * x, void * vy, int64_t k) {
         y[i].d = d;
         x += QK_K;
     }
+    if (nbtail > 0) {
+        // Compact tail block (same layout as the AVX branch above): d, sum,
+        // qs[32*nbtail], then per-16 (type 0/2) or per-32 float (type 1)
+        // block sums. The scalar loop above used to drop this tail.
+        block_q8_K * yb = &y[nb];
+        int8_t * q8 = yb->qs;
+        float max = 0;
+        float amax = 0;
+        for (int j = 0; j < 32*nbtail; ++j) {
+            float ax = fabsf(x[j]);
+            if (ax > amax) {
+                amax = ax; max = x[j];
+            }
+        }
+        if (!amax) {
+            yb->d = 0;
+            yb->sum = 0;
+            memset(q8, 0, 32*nbtail);
+            memset(q8 + 32*nbtail, 0, 4*nbtail);
+        } else {
+            const float iscale = -127.f/max;
+            for (int j = 0; j < 32*nbtail; ++j) {
+                int v = nearest_int(iscale*x[j]);
+                q8[j] = MIN(127, v);
+            }
+            float d = 1/iscale;
+            yb->d = d;
+            int tot = 0;
+            if constexpr (q8_type == 1) {
+                auto bs = (float *)(q8 + 32*nbtail);
+                for (int j = 0; j < nbtail; ++j) {
+                    int sum = 0;
+                    for (int ii = 0; ii < 32; ++ii) sum += q8[j*32 + ii];
+                    bs[j] = d*sum;
+                    tot += sum;
+                }
+            } else {
+                auto bs = (int16_t *)(q8 + 32*nbtail);
+                for (int j = 0; j < 2*nbtail; ++j) {
+                    int sum = 0;
+                    for (int ii = 0; ii < 16; ++ii) sum += q8[j*16 + ii];
+                    bs[j] = sum;
+                    tot += sum;
+                }
+            }
+            yb->sum = d*tot;
+        }
+    }
 #endif
 }
 }
@@ -4723,9 +4810,11 @@ void iqk_quantize_row_q8_K128(const float * x, void * vy, int64_t k) {
     assert(k % kBlockSize == 0);
     const int nb = k / kBlockSize;
     auto y = (block_q8_K128 *)vy;
-#ifdef __AVX2__
+#if defined(__AVX2__) || defined(__AVX__)
     const __m256 signBit = _mm256_set1_ps(-0.0f);
+#ifdef __AVX2__
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+#endif
     for (int i = 0; i < nb; i++) {
         const float * xb = x + i*kBlockSize;
         __m256 maxAbs = _mm256_setzero_ps();
@@ -4755,6 +4844,7 @@ void iqk_quantize_row_q8_K128(const float * x, void * vy, int64_t k) {
             __m256i i1 = _mm256_cvtps_epi32(v1);
             __m256i i2 = _mm256_cvtps_epi32(v2);
             __m256i i3 = _mm256_cvtps_epi32(v3);
+#ifdef __AVX2__
             int s = hsum_i32_8(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
             isum += s;
             y[i].bsums[ib] = s;
@@ -4763,6 +4853,31 @@ void iqk_quantize_row_q8_K128(const float * x, void * vy, int64_t k) {
             i0 = _mm256_packs_epi16( i0, i2 );
             i0 = _mm256_permutevar8x32_epi32( i0, perm );
             _mm256_storeu_si256((__m256i *)q8, i0);
+#else
+            // AVX1: 128-bit split-pack, see iqk_quantize_row_q8_K_T.
+            {
+                __m128i ni0 = _mm256_castsi256_si128(i0);
+                __m128i ni1 = _mm256_extractf128_si256(i0, 1);
+                __m128i ni2 = _mm256_castsi256_si128(i1);
+                __m128i ni3 = _mm256_extractf128_si256(i1, 1);
+                __m128i ni4 = _mm256_castsi256_si128(i2);
+                __m128i ni5 = _mm256_extractf128_si256(i2, 1);
+                __m128i ni6 = _mm256_castsi256_si128(i3);
+                __m128i ni7 = _mm256_extractf128_si256(i3, 1);
+                int s = hsum_i32_4(_mm_add_epi32(_mm_add_epi32(_mm_add_epi32(ni0, ni1), _mm_add_epi32(ni2, ni3)),
+                                                  _mm_add_epi32(_mm_add_epi32(ni4, ni5), _mm_add_epi32(ni6, ni7))));
+                isum += s;
+                y[i].bsums[ib] = s;
+                ni0 = _mm_packs_epi32(ni0, ni1);
+                ni2 = _mm_packs_epi32(ni2, ni3);
+                ni4 = _mm_packs_epi32(ni4, ni5);
+                ni6 = _mm_packs_epi32(ni6, ni7);
+                ni0 = _mm_packs_epi16(ni0, ni2);
+                ni4 = _mm_packs_epi16(ni4, ni6);
+                _mm_storeu_si128((__m128i *)(q8 +  0), ni0);
+                _mm_storeu_si128((__m128i *)(q8 + 16), ni4);
+            }
+#endif
             q8 += 32;
         }
         y[i].s = isum;
@@ -4840,9 +4955,11 @@ void iqk_quantize_row_q8_KV(const float * x, void * vy, int64_t k) {
     assert(k % 32 == 0);
     auto dptr = (float *)vy;
     auto q8 = (int8_t *)(dptr + 2);
-#ifdef __AVX2__
+#if defined(__AVX2__) || defined(__AVX__)
     const __m256 signBit = _mm256_set1_ps(-0.0f);
+#ifdef __AVX2__
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+#endif
     __m256 maxAbs = _mm256_setzero_ps();
     for (int ib = 0; ib < k/8; ++ib) {
         const __m256 v = _mm256_loadu_ps(x + 8*ib);
@@ -4856,7 +4973,11 @@ void iqk_quantize_row_q8_KV(const float * x, void * vy, int64_t k) {
     }
     dptr[0] = maxScalar / 127.f;
     auto mul = _mm256_set1_ps(1/dptr[0]);
+#ifdef __AVX2__
     auto isum = _mm256_setzero_si256();
+#else
+    int isum = 0;
+#endif
     for (int i = 0; i < k/32; i++) {
         __m256 v0 = _mm256_mul_ps(mul, _mm256_loadu_ps(x + 32*i +  0));
         __m256 v1 = _mm256_mul_ps(mul, _mm256_loadu_ps(x + 32*i +  8));
@@ -4870,16 +4991,44 @@ void iqk_quantize_row_q8_KV(const float * x, void * vy, int64_t k) {
         __m256i i1 = _mm256_cvtps_epi32(v1);
         __m256i i2 = _mm256_cvtps_epi32(v2);
         __m256i i3 = _mm256_cvtps_epi32(v3);
+#ifdef __AVX2__
         isum = _mm256_add_epi32(isum, _mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
         i0 = _mm256_packs_epi32( i0, i1 );
         i2 = _mm256_packs_epi32( i2, i3 );
         i0 = _mm256_packs_epi16( i0, i2 );
         i0 = _mm256_permutevar8x32_epi32( i0, perm );
         _mm256_storeu_si256((__m256i *)q8, i0);
+#else
+        // AVX1: 128-bit split-pack, see iqk_quantize_row_q8_K_T.
+        {
+            __m128i ni0 = _mm256_castsi256_si128(i0);
+            __m128i ni1 = _mm256_extractf128_si256(i0, 1);
+            __m128i ni2 = _mm256_castsi256_si128(i1);
+            __m128i ni3 = _mm256_extractf128_si256(i1, 1);
+            __m128i ni4 = _mm256_castsi256_si128(i2);
+            __m128i ni5 = _mm256_extractf128_si256(i2, 1);
+            __m128i ni6 = _mm256_castsi256_si128(i3);
+            __m128i ni7 = _mm256_extractf128_si256(i3, 1);
+            isum += hsum_i32_4(_mm_add_epi32(_mm_add_epi32(_mm_add_epi32(ni0, ni1), _mm_add_epi32(ni2, ni3)),
+                                              _mm_add_epi32(_mm_add_epi32(ni4, ni5), _mm_add_epi32(ni6, ni7))));
+            ni0 = _mm_packs_epi32(ni0, ni1);
+            ni2 = _mm_packs_epi32(ni2, ni3);
+            ni4 = _mm_packs_epi32(ni4, ni5);
+            ni6 = _mm_packs_epi32(ni6, ni7);
+            ni0 = _mm_packs_epi16(ni0, ni2);
+            ni4 = _mm_packs_epi16(ni4, ni6);
+            _mm_storeu_si128((__m128i *)(q8 +  0), ni0);
+            _mm_storeu_si128((__m128i *)(q8 + 16), ni4);
+        }
+#endif
         q8 += 32;
     }
     auto iptr = (int32_t *)(dptr + 1);
+#ifdef __AVX2__
     iptr[0] = hsum_i32_8(isum);
+#else
+    iptr[0] = isum;
+#endif
 #elif defined __ARM_NEON
     int32x4_t ival[8];
     auto vmax = vdupq_n_f32(0.f);

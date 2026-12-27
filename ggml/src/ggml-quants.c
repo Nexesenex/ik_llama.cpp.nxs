@@ -4083,9 +4083,17 @@ void dequantize_row_q8_K(const block_q8_K * restrict x, float * restrict y, int6
     const int64_t nb = k / QK_K;
 
     for (int i = 0; i < nb; i++) {
+#if defined(__AVX__)
+        const __m128 d = _mm_set1_ps(x[i].d);
+        for (int j = 0; j < QK_K; j += 4) {
+            _mm_storeu_ps(y + j, _mm_mul_ps(d, _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(x[i].qs + j))))));
+        }
+        y += QK_K;
+#else
         for (int j = 0; j < QK_K; ++j) {
             *y++ = x[i].d * x[i].qs[j];
         }
+#endif
     }
 }
 
