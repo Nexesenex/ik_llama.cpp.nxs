@@ -2048,12 +2048,34 @@ void vec_dot_iq2_ks_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
             const int8_t * values4 = extra & 8 ? iq2nl_values + 4 : iq2nl_values;
             extra >>= 4;
             int sumi1 = 0, sumi2 = 0, sumi3 = 0, sumi4 = 0;
+#if defined __SSSE3__ || defined __AVX__
+            {
+                const int8_t * values_arr[4] = { values1, values2, values3, values4 };
+                int * sumi_arr[4] = { &sumi1, &sumi2, &sumi3, &sumi4 };
+                for (int g = 0; g < 4; ++g) {
+                    const __m128i lut = _mm_loadl_epi64((const __m128i *)values_arr[g]);
+                    const __m128i sh = _mm_cvtsi32_si128(2*g);
+                    __m128i acc = _mm_setzero_si128();
+                    for (int h = 0; h < 32; h += 16) {
+                        const __m128i idx = _mm_and_si128(_mm_srl_epi16(_mm_loadu_si128((const __m128i *)(qs + h)), sh), _mm_set1_epi8(3));
+                        const __m128i v = _mm_shuffle_epi8(lut, idx);
+                        const __m128i w = _mm_loadu_si128((const __m128i *)(q8 + 32*g + h));
+                        const __m128i p = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                        acc = _mm_add_epi32(acc, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                    }
+                    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 0, 3, 2)));
+                    acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(2, 3, 0, 1)));
+                    *sumi_arr[g] = _mm_cvtsi128_si32(acc);
+                }
+            }
+#else
             for (int j = 0; j < 32; ++j) {
                 sumi1 += q8[j+ 0] * values1[(qs[j] >> 0) & 3];
                 sumi2 += q8[j+32] * values2[(qs[j] >> 2) & 3];
                 sumi3 += q8[j+64] * values3[(qs[j] >> 4) & 3];
                 sumi4 += q8[j+96] * values4[(qs[j] >> 6) & 3];
             }
+#endif
             sumi += d1*sumi1 + d2*sumi2 + d3*sumi3 + d4*sumi4;
             q8 += 128;
             qs +=  32;
@@ -3426,10 +3448,34 @@ void vec_dot_iq4_k_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx,
             const int8_t * values2 = iq4k_values +  8*(extra & 2);
             extra >>= 2;
             int sumi1 = 0, sumi2 = 0;
+#if defined __SSSE3__ || defined __AVX__
+            {
+                const __m128i lut1 = _mm_loadu_si128((const __m128i *)values1);
+                const __m128i lut2 = _mm_loadu_si128((const __m128i *)values2);
+                const __m128i qs128 = _mm_loadu_si128((const __m128i *)qs);
+                __m128i acc1 = _mm_setzero_si128();
+                __m128i acc2 = _mm_setzero_si128();
+                __m128i v = _mm_shuffle_epi8(lut1, _mm_and_si128(qs128, _mm_set1_epi8(0xf)));
+                __m128i w = _mm_loadu_si128((const __m128i *)(q8 + 0));
+                __m128i p = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                acc1 = _mm_add_epi32(acc1, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                v = _mm_shuffle_epi8(lut2, _mm_and_si128(_mm_srli_epi16(qs128, 4), _mm_set1_epi8(0xf)));
+                w = _mm_loadu_si128((const __m128i *)(q8 + 16));
+                p = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                acc2 = _mm_add_epi32(acc2, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                acc1 = _mm_add_epi32(acc1, _mm_shuffle_epi32(acc1, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc1 = _mm_add_epi32(acc1, _mm_shuffle_epi32(acc1, _MM_SHUFFLE(2, 3, 0, 1)));
+                acc2 = _mm_add_epi32(acc2, _mm_shuffle_epi32(acc2, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc2 = _mm_add_epi32(acc2, _mm_shuffle_epi32(acc2, _MM_SHUFFLE(2, 3, 0, 1)));
+                sumi1 = _mm_cvtsi128_si32(acc1);
+                sumi2 = _mm_cvtsi128_si32(acc2);
+            }
+#else
             for (int j = 0; j < 16; ++j) {
                 sumi1 += q8[j+ 0] * values1[qs[j] & 0xf];
                 sumi2 += q8[j+16] * values2[qs[j] >>  4];
             }
+#endif
             sum += ls1*sumi1 + ls2*sumi2;
             qs += 16;
             q8 += 32;
@@ -5550,10 +5596,29 @@ void  vec_dot_iq4_ks_q8_k(int n, float * s, size_t bs, const void * vx, size_t b
             //int ls = (x[ibl].scales[ib] & 254) - 127;
             const int8_t * values = iq4k_values + ((x[ibl].scales[ib] & 1) << 4);
             int suml = 0;
+#if defined __SSSE3__ || defined __AVX__
+            {
+                const __m128i lut = _mm_loadu_si128((const __m128i *)values);
+                const __m128i qx128 = _mm_loadu_si128((const __m128i *)qx);
+                __m128i acc = _mm_setzero_si128();
+                __m128i v = _mm_shuffle_epi8(lut, _mm_and_si128(qx128, _mm_set1_epi8(0xf)));
+                __m128i w = _mm_loadu_si128((const __m128i *)qy);
+                __m128i p = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                acc = _mm_add_epi32(acc, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                v = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(qx128, 4), _mm_set1_epi8(0xf)));
+                w = _mm_loadu_si128((const __m128i *)(qy + kBlockSize/2));
+                p = _mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v));
+                acc = _mm_add_epi32(acc, _mm_madd_epi16(p, _mm_set1_epi16(1)));
+                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc = _mm_add_epi32(acc, _mm_shuffle_epi32(acc, _MM_SHUFFLE(2, 3, 0, 1)));
+                suml = _mm_cvtsi128_si32(acc);
+            }
+#else
             for (int j = 0; j < kBlockSize/2; ++j) {
                 suml += qy[j               ] * values[qx[j] & 0xf]
                       + qy[j + kBlockSize/2] * values[qx[j] >>  4];
             }
+#endif
             sumf += dl * suml;
             //sumi += ls * suml;
             qy += kBlockSize;
@@ -12188,7 +12253,17 @@ void vec_dot_iq4_kt_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx
     dequantize_row_iq4_kt((const block_iq4_kt *)vx, a.data(), n);
     const float * y = (const float *)vy;
     float sum = 0;
-    for (int i = 0; i < n; ++i) sum += a[i] * y[i];
+    int i = 0;
+#if defined __AVX__
+    {
+        __m256 vsum = _mm256_setzero_ps();
+        for (; i + 7 < n; i += 8) vsum = _mm256_add_ps(vsum, _mm256_mul_ps(_mm256_loadu_ps(a.data() + i), _mm256_loadu_ps(y + i)));
+        float tmp[8];
+        _mm256_storeu_ps(tmp, vsum);
+        sum = tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+    }
+#endif
+    for (; i < n; ++i) sum += a[i] * y[i];
     *s = sum;
 #endif
 

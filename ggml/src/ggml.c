@@ -723,14 +723,11 @@ static void vec_dot_deq_##name(int n, float * s, size_t bs, const void * vx, siz
     GGML_ASSERT(tmp); \
     ggml_internal_get_type_traits(TYPE).to_float(vx, tmp, n); \
     const float * y = (const float *) vy; \
-    float sum = 0; \
-    for (int i = 0; i < n; ++i) sum += tmp[i]*y[i]; \
-    *s = sum; \
+    ggml_vec_dot_f32(n, s, bs, tmp, bx, y, by, nrc); \
     free(tmp); \
 }
 GGML_DEQUANT_DOT(q6_0, GGML_TYPE_Q6_0)
 GGML_DEQUANT_DOT(iq3_k, GGML_TYPE_IQ3_K)
-GGML_DEQUANT_DOT(iq5_ks, GGML_TYPE_IQ5_KS)
 GGML_DEQUANT_DOT(iq6_k, GGML_TYPE_IQ6_K)
 GGML_DEQUANT_DOT(mxfp4, GGML_TYPE_MXFP4)
 GGML_DEQUANT_DOT(iq1_kt, GGML_TYPE_IQ1_KT)
@@ -1656,13 +1653,8 @@ static const ggml_type_traits_t type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq5_ks,
         .from_float               = quantize_row_iq5_ks,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq5_ks_ref,
-#if !GGML_USE_IQK_MULMAT
-        .vec_dot                  = vec_dot_deq_iq5_ks,
-        .vec_dot_type             = GGML_TYPE_F32,
-#else
         .vec_dot                  = vec_dot_iq5_ks_q8_k,
         .vec_dot_type             = GGML_TYPE_Q8_K,
-#endif
         .nrows                    = 1,
         .row_meta_size            = 4,
     },

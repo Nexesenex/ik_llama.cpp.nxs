@@ -5738,18 +5738,34 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * restrict s, size_t bs, const void * r
 }
 
 void ggml_vec_dot_q6_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
+    // Scalar fallback (mirrors dequantize_row_q6_0) for plain Q8_0
+    // activations: IQK-off/direct callers. With IQK on, the activation type
+    // is Q8_0_X4/Q8_2_X4 and iqk_mul_mat handles Q6_0, so keep aborting
+    // rather than silently returning 0 or misreading the layout.
 #if GGML_USE_IQK_MULMAT
     GGML_ABORT("fatal error");
 #endif
-    UNUSED(n);
+    GGML_ASSERT(nrc == 1);
+    GGML_ASSERT(n % QK6_0 == 0);
     UNUSED(bs);
-    UNUSED(vx);
     UNUSED(bx);
-    UNUSED(vy);
     UNUSED(by);
-    UNUSED(nrc);
-    // TODO
-    *s = 0;
+    const block_q6_0 * x = (const block_q6_0 *)vx;
+    const block_q8_0 * y = (const block_q8_0 *)vy;
+    const int nb = n / QK6_0;
+    float sumf = 0;
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_FP16_TO_FP32(x[ib].d) * GGML_FP16_TO_FP32(y[ib].d);
+        int sumi = 0;
+        for (int j = 0; j < QK6_0/2; ++j) {
+            const uint8_t h = x[ib].qh[j % (QK6_0/4)] >> 4*(j/(QK6_0/4));
+            const int32_t x0 = ((x[ib].qs[j] & 0x0F) | ((h << 4) & 0x30)) - 32;
+            const int32_t x1 = ((x[ib].qs[j] >>   4) | ((h << 2) & 0x30)) - 32;
+            sumi += x0 * y[ib].qs[j] + x1 * y[ib].qs[j + QK6_0/2];
+        }
+        sumf += d * sumi;
+    }
+    *s = sumf;
 }
 
 void ggml_vec_dot_q8_0_q8_0(int n, float * restrict s, size_t bs, const void * restrict vx, size_t bx, const void * restrict vy, size_t by, int nrc) {
