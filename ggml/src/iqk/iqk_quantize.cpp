@@ -1504,6 +1504,54 @@ void vec_dot_iq2_k_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx,
         return;
     }
 #endif
+    // No IQK kernel (e.g. AVX1-only): SSSE3 128-bit dot (same LUT +
+    // maddubs pattern as vec_dot_iq2_ks_q8_k), dequantize fallback elsewhere.
+#if defined __SSSE3__ || defined __AVX__
+    {
+        const block_iq2_k * x = (const block_iq2_k *)vx;
+        const block_q8_K  * y = (const block_q8_K  *)vy;
+        const int nb = n / QK_K;
+        float sumf = 0;
+        for (int i = 0; i < nb; i++) {
+            const float d = GGML_FP16_TO_FP32(x[i].d);
+            const uint8_t * qs = x[i].qs;
+            const int8_t * q8 = y[i].qs;
+            uint16_t extra = x[i].extra;
+            int sumi = 0;
+            int shift = 0;
+            for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+                const int dl1 = (x[i].scales[ib32] & 0xf) - 8;
+                const int dl2 = (x[i].scales[ib32] >> 4) - 8;
+                const int8_t * values1 = extra & 1 ? iq2nl_values + 4 : iq2nl_values;
+                const int8_t * values2 = extra & 2 ? iq2nl_values + 4 : iq2nl_values;
+                extra >>= 2;
+                const __m128i sh = _mm_cvtsi32_si128(shift);
+                const __m128i mask3 = _mm_set1_epi8(3);
+                const __m128i ones = _mm_set1_epi16(1);
+                __m128i v = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *)values1),
+                        _mm_and_si128(_mm_srl_epi16(_mm_loadu_si128((const __m128i *)qs), sh), mask3));
+                __m128i w = _mm_loadu_si128((const __m128i *)(q8 + 0));
+                __m128i acc1 = _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v)), ones);
+                acc1 = _mm_add_epi32(acc1, _mm_shuffle_epi32(acc1, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc1 = _mm_add_epi32(acc1, _mm_shuffle_epi32(acc1, _MM_SHUFFLE(2, 3, 0, 1)));
+                const int sumi1 = _mm_cvtsi128_si32(acc1);
+                v = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *)values2),
+                        _mm_and_si128(_mm_srl_epi16(_mm_loadu_si128((const __m128i *)(qs + 16)), sh), mask3));
+                w = _mm_loadu_si128((const __m128i *)(q8 + 16));
+                __m128i acc2 = _mm_madd_epi16(_mm_maddubs_epi16(_mm_abs_epi8(v), _mm_sign_epi8(w, v)), ones);
+                acc2 = _mm_add_epi32(acc2, _mm_shuffle_epi32(acc2, _MM_SHUFFLE(1, 0, 3, 2)));
+                acc2 = _mm_add_epi32(acc2, _mm_shuffle_epi32(acc2, _MM_SHUFFLE(2, 3, 0, 1)));
+                const int sumi2 = _mm_cvtsi128_si32(acc2);
+                sumi += dl1*sumi1 + dl2*sumi2;
+                q8 += 32;
+                shift += 2;
+                if (shift == 8) { qs += 32; shift = 0; }
+            }
+            sumf += d * y[i].d * sumi;
+        }
+        *s = sumf;
+    }
+#else
     // No IQK kernel (e.g. AVX1-only): dequantize both sides and dot in F32.
     {
         std::vector<float> a(n), b(n);
@@ -1513,6 +1561,7 @@ void vec_dot_iq2_k_q8_k(int n, float * s, size_t bs, const void * vx, size_t bx,
         for (int i = 0; i < n; ++i) sum += a[i] * b[i];
         *s = sum;
     }
+#endif
 
 }
 
