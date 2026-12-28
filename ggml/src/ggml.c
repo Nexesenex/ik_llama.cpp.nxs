@@ -20519,7 +20519,7 @@ static void ggml_moe_up_act_chunk(
 }
 #endif
 
-<static int ggml_moe_num_chunks(int64_t n_rows, int64_t n_tokens, int64_t n_tokens_total, int nth, bool act) {
+static int ggml_moe_num_chunks(int64_t n_rows, int64_t n_tokens, int64_t n_tokens_total, int nth, bool act) {
     if (n_tokens == 0) {
         return 0;
     }
