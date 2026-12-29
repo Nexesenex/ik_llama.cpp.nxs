@@ -3144,13 +3144,14 @@ static bool test_backend(ggml_backend_t backend, test_mode mode, const char * op
 
     // DeepSeek-V4 decode: D512, 64:1 MQA, sinks, sparse visibility, optionally K == V.
     // The CPU reference uses the generic FA here: the IQK CPU FA is off for some of these shapes (kv = 256 with
-    // few visible rows), see test_flash_attn_ext_dsv4::cpu_iqk.
+    // few visible rows), see test_flash_attn_ext_dsv4::cpu_iqk. Exception: quantized KV on a capable IQK build
+    // must go through the IQK FA - the generic FA would call the abort-guarded plain vec_dot with X4 activations.
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         for (bool kv_same : {false, true}) {
             for (int kv : {256, 512, 1024, 4096}) {
                 for (int nb : {1, 4}) {
                     for (int n_valid : {1, 129, kv/2, kv}) {
-                        test_cases.emplace_back(new test_flash_attn_ext_dsv4(512, 64, kv, nb, n_valid, type_KV, kv_same));
+                        test_cases.emplace_back(new test_flash_attn_ext_dsv4(512, 64, kv, nb, n_valid, type_KV, kv_same, type_KV == GGML_TYPE_Q8_0));
                     }
                 }
             }
