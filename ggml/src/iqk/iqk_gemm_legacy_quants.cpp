@@ -2199,7 +2199,7 @@ static inline void mul_mat_q8_0_r8_q8_2_avx2(int n, const void * vx, size_t bx, 
     __m256 acc[nrc_y] = {};
     float d8[4*nrc_y];
     __m256i qx[4], sx[4];
-<#if defined(HAVE_VNNI256) || defined(HAVE_VNNIINT8)
+#if defined(HAVE_VNNI256) || defined(HAVE_VNNIINT8)
     auto dot = [&qx, &sx] (const int8_t * qy) {
 #ifdef HAVE_VNNIINT8
         auto sumi = _mm256_setzero_si256();
@@ -2222,7 +2222,7 @@ static inline void mul_mat_q8_0_r8_q8_2_avx2(int n, const void * vx, size_t bx, 
     auto load_y = [] (const int8_t * qy) { return _mm256_castps_si256(_mm256_broadcast_ss((const float *)qy)); };
     auto dot = [&qx, &sx, &m1, &load_y] (const int8_t * qy) {
         auto sumi1 = _mm256_add_epi32(
-<                _mm256_madd_epi16(m1, _mm256_maddubs_epi16(sx[0], _mm256_sign_epi8(load_y(qy +  0), qx[0]))),
+                _mm256_madd_epi16(m1, _mm256_maddubs_epi16(sx[0], _mm256_sign_epi8(load_y(qy +  0), qx[0]))),
                 _mm256_madd_epi16(m1, _mm256_maddubs_epi16(sx[1], _mm256_sign_epi8(load_y(qy +  4), qx[1])))
         );
         auto sumi2 = _mm256_add_epi32(
