@@ -12,6 +12,7 @@
 
 #include "unit_test.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -20,8 +21,10 @@
 #include <cstring>
 #include <ctime>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "ggml.h"
@@ -31,6 +34,7 @@
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_mul_mat.h"
 #ifdef _WIN32
+#include <malloc.h>
 #include <windows.h>
 #elif defined(__linux__)
 #include <sched.h>
@@ -650,6 +654,633 @@ int run(const Options & opt, std::vector<Result> & rows_out) {
 
     printf("=== bench done: %d stages, %d skips ===\n", n_stages, n_skip);
     return 0;
+}
+
+// ---- convert-vs-direct crossover sweep (--bench-xover) ----
+//
+// The is_dequant_better thresholds decide at which Ny (tokens per matmul)
+// converting weights on the fly beats the direct kernel. fijam's upstream
+// issue ikawrakow/ik_llama.cpp#3388 measured on AVX512-VNNI that several
+// thresholds are now too high, and asked for cross-machine data first.
+// This mode answers the same question per quant type on THIS binary:
+// for each type with a conversion target, sweep Ny at fixed (n, Nx) and
+// time four rows per Ny (median of xover_runs timed runs):
+//   direct     forced-direct kernel (Nx-mismatch trick, see below)
+//   convkernel converted kernel only, weights pre-converted (load-time
+//              conversion world; decomposition of the row below)
+//   convert    tiled convert+mul, production-style 32-row tiles, so the
+//              converted tile stays hot (the row the threshold compares)
+//   prod       real iqk_mul_mat dispatch (validates gates; regret vs best)
+// Crossover Ny* = first sampled Ny where the alternative beats direct by
+// more than the 2% significance band at that Ny and every larger sampled
+// Ny. Printed per type against the current iqk_dequant_type flip point.
+//
+// Forced-direct has no public API (iqk_mul_mat converts internally), so:
+// primary trick = largest Nx_dir <= Nx with Nx_dir % num_rows(t) == 0 but
+// Nx_dir % num_rows(deq) != 0, which defeats both convert gates. Fallback
+// for equal-row types (IQ4_XS_R8 -> Q8_K_R8) = iqk_set_direct_repacked,
+// which is_dequant_better honors for the listed R4/R8 set only (verified
+// by querying under the flag). If neither works, direct rows exist only
+// below the current flip point (genuinely direct there).
+//
+// Threads: honors --bench-threads / --bench-t8421 via run_mt (like the
+// mul stages), with --bench-pin/--bench-pcores locking workers 1:1 in
+// list order. The crossover is a per-thread-count quantity (split gates
+// move with nth, e.g. the small-Nx Ny>=64 blanket), so multi-sweep runs
+// save per-T labels and every row note carries t<N>. The manual
+// convert+mul row partitions its 32-row tiles across threads (one
+// aligned tile buffer per worker), mirroring production per-thread
+// x-slices; probing/validation stays single-threaded (prepare outcomes
+// do not depend on nth).
+
+// Activation candidates for the xover probes, first win per (path, Ny).
+// Wider than kBTypes: converted targets want Q8_1 / Q8_2_X4 / Q8_0_X4,
+// the NT family wants Q8_K128.
+static const int kXoverBTypes[] = { GGML_TYPE_Q8_K, GGML_TYPE_Q8_K32, GGML_TYPE_Q8_K128,
+                                    GGML_TYPE_Q8_1, GGML_TYPE_Q8_2_X4, GGML_TYPE_Q8_0_X4,
+                                    GGML_TYPE_Q8_0 };
+
+// Flagship quants first (daily drivers), rest of the registry after, in
+// type-id order. Names are ggml_type_name() output, compared lowercase.
+static const char * kFlagships[] = {
+    "iq4_xs", "mxfp4", "q4_k", "q5_k", "q6_k", "q3_k", "iq3_s",
+    "q8_0", "q6_0", "q5_0",
+    "iq4_xs_r8", "iq4_xs_r16", "mxfp4_r8", "q4_k_r4", "q5_k_r4", "q6_k_r4",
+    "q3_k_r4", "iq3_s_r4", "q8_0_r8", "q6_0_r4", "q5_0_r4",
+};
+
+static std::string xover_lower(const std::string & s) {
+    std::string r = s;
+    for (size_t i = 0; i < r.size(); ++i)
+        if (r[i] >= 'A' && r[i] <= 'Z') r[i] = (char)(r[i] - 'A' + 'a');
+    return r;
+}
+
+static int flagship_rank(const std::string & name) {
+    std::string q = xover_lower(name);
+    for (size_t i = 0; i < sizeof(kFlagships) / sizeof(kFlagships[0]); ++i)
+        if (q == kFlagships[i]) return (int)i;
+    return 1000000;
+}
+
+static uint8_t * xover_aligned_alloc(size_t bytes) {
+    if (!bytes) bytes = 64;
+#ifdef _WIN32
+    return (uint8_t *)_aligned_malloc(bytes, 64);
+#else
+    size_t sz = ((bytes + 63) / 64) * 64;
+    return (uint8_t *)aligned_alloc(64, sz);
+#endif
+}
+
+static void xover_aligned_free(uint8_t * p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
+
+// Median of `runs` adaptive timed runs (fijam protocol: median of three).
+static double xover_timed_ms(const Options & o, const std::function<void()> & fn,
+                             int runs, int & reps_out) {
+    std::vector<std::pair<double, int>> v;
+    for (int i = 0; i < runs; ++i) {
+        int r = 0;
+        double ms = timed_ms(fn, r, o.xover_target_ms, 1000000, o.xover_warmup_ms);
+        v.emplace_back(ms, r);
+    }
+    std::sort(v.begin(), v.end());
+    reps_out = v[v.size() / 2].second;
+    return v[v.size() / 2].first;
+}
+
+// First sampled Ny where alt beats dir by >2% and stays ahead at every
+// larger sampled Ny (both measured). -1 = no crossover within the sweep.
+static int xover_at(const std::vector<double> & dir, const std::vector<double> & alt,
+                    const std::vector<int> & nys) {
+    for (size_t i = 0; i < nys.size(); ++i) {
+        if (dir[i] <= 0 || alt[i] <= 0 || alt[i] > dir[i] * 0.98) continue;
+        bool sustained = true;
+        for (size_t j = i + 1; j < nys.size(); ++j) {
+            if (dir[j] > 0 && alt[j] > 0 && alt[j] > dir[j] * 0.98) { sustained = false; break; }
+        }
+        if (sustained) return nys[i];
+    }
+    return -1;
+}
+
+int run_xover(const Options & opt, std::vector<Result> & rows_out) {
+#ifndef TEST_DISPATCH
+    (void)opt; (void)rows_out;
+    printf("  [SKIP] xover: compiled without TEST_DISPATCH\n");
+    return 1;
+#else
+    // Ny sweep: hits every current threshold (16/24/32/64/128) with fine
+    // granularity at the low end where crossovers cluster.
+    std::vector<int> nys = opt.xover_ny;
+    if (nys.empty())
+        nys = { 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32,
+                36, 40, 48, 56, 64, 80, 96, 112, 128 };
+    std::sort(nys.begin(), nys.end());
+    nys.erase(std::unique(nys.begin(), nys.end()), nys.end());
+    nys.erase(std::remove_if(nys.begin(), nys.end(), [](int y) { return y < 1; }), nys.end());
+    if (nys.empty()) { printf("  [SKIP] xover: empty Ny list\n"); return 1; }
+    const int max_ny = nys.back();
+    const int nx_base = opt.xover_nx > 0 ? opt.xover_nx : 512;
+    const int runs = opt.xover_runs > 0 ? opt.xover_runs : 1;
+    const int T = opt.threads < 1 ? 1 : opt.threads;
+    const std::string thr_note = T > 1 ? (" t" + std::to_string(T)) : std::string("");
+
+    printf("=== IQK convert-vs-direct crossover sweep (simd=%s, threads=%d, OMP_NUM_THREADS=%s) ===\n",
+           simd_name(), T,
+           std::getenv("OMP_NUM_THREADS") ? std::getenv("OMP_NUM_THREADS") : "<unset>");
+    printf("build: %s (stamped on every row below and all DB records)\n", build_id());
+    printf("Nx base=%d (rounded per type), Ny x%d values, median of %d runs, window %.4g ms + %.4g ms warmup\n",
+           nx_base, (int)nys.size(), runs, opt.xover_target_ms, opt.xover_warmup_ms);
+    printf("rows per Ny: direct | convkernel (pre-converted) | convert (tiled convert+mul) | prod (real dispatch)\n");
+    if (T > 1)
+        printf("note: crossover is per thread count (split gates move with nth); rows carry t%d in the note, multi-sweeps save per-T labels.\n", T);
+
+    // Core lock set, ordered (mirrors run()): --bench-pcores list first,
+    // else the single --bench-pin cpu, else unpinned. Thread t pins to
+    // list[t % n) while cores are exclusive.
+    std::vector<int> lock_cores;
+    for (int c : opt.pcores) {
+        if (c < 0 || c >= 64) { printf("  [WARN] lock core %d out of range, dropped\n", c); continue; }
+        lock_cores.push_back(c);
+    }
+    if (lock_cores.empty() && opt.pin_cpu >= 0) {
+        if (opt.pin_cpu >= 64) printf("  [WARN] bench-pin %d out of range, continuing unpinned\n", opt.pin_cpu);
+        else lock_cores.push_back(opt.pin_cpu);
+    }
+    uint64_t amask = 0; bool have_mask = false;
+    if (T == 1 && !lock_cores.empty()) { amask = (uint64_t)1 << (unsigned)lock_cores[0]; have_mask = true; }
+    else if (opt.use_mask) { amask = opt.pin_mask; have_mask = true; }
+    else if (!lock_cores.empty()) {
+        for (int c : lock_cores) amask |= (uint64_t)1 << (unsigned)c;
+        have_mask = true;
+    }
+    apply_mask(amask, have_mask);
+    if (T > 1 && !lock_cores.empty()) {
+        std::string asg;
+        for (int t = 0; t < T; ++t) {
+            if (t) asg += " ";
+            asg += "T" + std::to_string(t) + "->cpu" + std::to_string(lock_cores[(size_t)t % lock_cores.size()]);
+        }
+        printf("  [BENCH] thread lock: %s\n", asg.c_str());
+        if (T > (int)lock_cores.size())
+            printf("  [WARN] threads=%d exceed %d locked cores; sharing round-robin\n", T, (int)lock_cores.size());
+    }
+
+    // Registry: same admission as run() (every sized non-plain type).
+    struct XReg { enum ggml_type t; std::string name; };
+    std::vector<XReg> reg;
+    for (int ti = 0; ti < GGML_TYPE_COUNT; ++ti) {
+        enum ggml_type t = (enum ggml_type)ti;
+        if (ggml_type_size(t) == 0 || ggml_blck_size(t) == 0) continue;
+        if (plain_type(t)) continue;
+        const char * nm = ggml_type_name(t);
+        std::string label = (nm && nm[0] && strcmp(nm, "?")) ? nm : ("t" + std::to_string(ti));
+        if (!match_filter(opt, "xover", label)) continue;
+        XReg e; e.t = t; e.name = label;
+        reg.push_back(e);
+    }
+    std::stable_sort(reg.begin(), reg.end(), [](const XReg & a, const XReg & b) {
+        return flagship_rank(a.name) < flagship_rank(b.name);
+    });
+
+    // Worklist: one entry per (type, conversion-target variant). The two
+    // r16-path settings are probed separately; distinct targets survive
+    // (on VNNI builds only IQ4_XS/IQ4_XS_R8 differ, others collapse to one).
+    struct XVar { int deq; bool r16; };
+    struct XWork {
+        enum ggml_type t;
+        std::string name;
+        int deq;
+        bool r16;
+        bool multi;              // type has >1 target variants
+        bool first_variant;
+        int n, nx, nx_dir;
+        bool via_flag;           // direct forced by iqk_set_direct_repacked
+        int cur_thr;             // first Ny (1..max_ny) iqk_dequant_type flips, 0 = none
+        int nr_t, nr_deq;
+        // Per-Ny validation results (probed once, single calls).
+        std::vector<int> b_dir, b_conv, b_prod; // -1 = no working B at that Ny
+        std::vector<char> ok_prod, ok_conv;   // convert = convkernel ok && converter ok
+        // Direct timings live on the first variant (rows emitted once);
+        // later variants borrow them for their summary lines.
+        std::vector<double> ms_dir_store;
+        int bdir_any_store = -1;
+    };
+    struct XSkip { std::string name; const char * why; };
+    std::vector<XWork> works;
+    std::vector<XSkip> skips;
+
+    for (size_t ri = 0; ri < reg.size(); ++ri) {
+        enum ggml_type t = reg[ri].t;
+        const std::string & qname = reg[ri].name;
+        // Distinct conversion targets across the r16-path settings.
+        std::vector<XVar> vars;
+        for (int s = 0; s < 2; ++s) {
+            bool r16 = (s == 1);
+            iqk_set_r16_path(r16);
+            int d = iqk_dequant_type((int)t, max_ny);
+            iqk_set_r16_path(false);
+            if (d == (int)t) continue;
+            bool dup = false;
+            for (size_t k = 0; k < vars.size(); ++k) if (vars[k].deq == d) dup = true;
+            if (!dup) { XVar v; v.deq = d; v.r16 = r16; vars.push_back(v); }
+        }
+        if (vars.empty()) { skips.push_back({ qname, "direct-only (no conversion target)" }); continue; }
+
+        const int nr_t = iqk_num_rows((int)t);
+        // Direct rows are shared across variants, so the Nx-mismatch
+        // trick must defeat EVERY variant's convert gate: x % nr_t == 0
+        // (direct kernel validity) and x % nr_deq != 0 for all variants.
+        // When a variant has nr_deq == nr_t (IQ4_XS_R8 -> Q8_K_R8) no
+        // such x exists and the -rtrd flag below takes over.
+        std::vector<int> nr_deqs;
+        for (size_t k = 0; k < vars.size(); ++k) nr_deqs.push_back(iqk_num_rows(vars[k].deq));
+
+        // Forced-direct geometry: Nx-mismatch trick, else -rtrd flag.
+        int nx_dir = -1;
+        bool via_flag = false;
+        int nx0 = ((nx_base + 31) / 32) * 32;
+        for (int x = nx0; x >= 32; --x) {
+            if (nr_t <= 0 || x % nr_t != 0) continue;
+            bool blocked = true;
+            for (size_t k = 0; k < nr_deqs.size(); ++k)
+                if (nr_deqs[k] > 0 && x % nr_deqs[k] == 0) blocked = false;
+            if (blocked) { nx_dir = x; break; }
+        }
+        if (nx_dir < 0) {
+            iqk_set_direct_repacked(true);
+            bool feasible = iqk_dequant_type((int)t, max_ny) == (int)t;
+            iqk_set_direct_repacked(false);
+            if (feasible) { via_flag = true; nx_dir = nx0; }
+        }
+
+        for (size_t vi = 0; vi < vars.size(); ++vi) {
+            int deq = vars[vi].deq;
+            const int64_t bs_t = ggml_blck_size(t), bs_d = ggml_blck_size((enum ggml_type)deq);
+            if (bs_t <= 0 || bs_d <= 0) { skips.push_back({ qname, "no stub traits for target" }); continue; }
+            int n = 0;
+            for (int cand : { 1024, 2048, 4096, 8192 }) {
+                if (cand % bs_t == 0 && cand % bs_d == 0) { n = cand; break; }
+            }
+            if (!n) { skips.push_back({ qname, "no n divisible by blck(t) and blck(deq)" }); continue; }
+            int nr_deq = iqk_num_rows(deq);
+            int nx = nx0;
+            int guard = 0;
+            while ((nr_t > 0 && nx % nr_t != 0) || (nr_deq > 0 && nx % nr_deq != 0)) {
+                nx += 32;
+                if (++guard > 64) break;
+            }
+            if (guard > 64) { skips.push_back({ qname, "Nx cannot satisfy num_rows(t)/num_rows(deq)" }); continue; }
+            size_t rowA = ggml_row_size(t, n);
+            size_t rowDeq = ggml_row_size((enum ggml_type)deq, n);
+            if (!rowA || !rowDeq) { skips.push_back({ qname, "zero row size" }); continue; }
+
+            // Current flip point under this variant's r16 setting.
+            iqk_set_r16_path(vars[vi].r16);
+            int cur_thr = 0;
+            for (int y = 1; y <= max_ny; ++y) {
+                if (iqk_dequant_type((int)t, y) != (int)t) { cur_thr = y; break; }
+            }
+            // Converter probe (full Nx into a scratch target buffer).
+            std::vector<uint8_t> A((size_t)nx * rowA + 64);
+            xs_seed((uint64_t)(t + 1) * 100003ull + 77);
+            xs_fill(A.data(), A.size());
+            uint8_t * tmp = xover_aligned_alloc((size_t)nx * rowDeq + 64);
+            bool conv_ok = tmp && iqk_convert_repack_for_test((int)t, n, A.data(), rowA, tmp, 0, nx);
+            xover_aligned_free(tmp);
+            iqk_set_r16_path(false);
+            if (!conv_ok) { skips.push_back({ qname, "no converter on this build" }); continue; }
+
+            XWork w;
+            w.t = t; w.name = qname; w.deq = deq; w.r16 = vars[vi].r16;
+            w.multi = vars.size() > 1; w.first_variant = (vi == 0);
+            w.n = n; w.nx = nx; w.nx_dir = nx_dir; w.via_flag = via_flag;
+            w.cur_thr = cur_thr; w.nr_t = nr_t; w.nr_deq = nr_deq;
+            w.b_dir.assign(nys.size(), -1); w.b_conv.assign(nys.size(), -1);
+            w.b_prod.assign(nys.size(), -1);
+            w.ok_prod.assign(nys.size(), 0); w.ok_conv.assign(nys.size(), 0);
+            works.push_back(std::move(w));
+        }
+    }
+
+    // Exact plan: 1 SKIP line per skipped type + per work: direct rows
+    // (first variant only) + convkernel + convert + prod, per Ny.
+    int plan = (int)skips.size();
+    for (size_t wi = 0; wi < works.size(); ++wi) {
+        // Direct rows (also as SKIP when no forced-direct geometry
+        // exists) live on the first variant only: 4 paths there, 3 after.
+        int paths = works[wi].first_variant ? 4 : 3;
+        plan += paths * (int)nys.size();
+    }
+    g_plan_total = plan;
+    g_plan_done = 0;
+    printf("=== xover plan: %d lines (%d works, %d skips, exact) ===\n",
+           plan, (int)works.size(), (int)skips.size());
+    for (size_t si = 0; si < skips.size(); ++si)
+        printf("  [SKIP] [%d/%d] xover %-14s (%s)\n", ++g_plan_done, g_plan_total,
+               skips[si].name.c_str(), skips[si].why);
+
+    int n_stages = 0, n_skip = 0;
+
+    for (size_t wi = 0; wi < works.size(); ++wi) {
+        XWork & w = works[wi];
+        enum ggml_type t = w.t;
+        const int n = w.n, nx = w.nx;
+        const size_t rowA = ggml_row_size(t, n);
+        const size_t rowDeq = ggml_row_size((enum ggml_type)w.deq, n);
+        const std::string deq_name = ggml_type_name((enum ggml_type)w.deq);
+        printf("--- xover %-14s deq=%-12s n=%-5d nx=%-5d cur=%d ---\n",
+               w.name.c_str(), deq_name.c_str(), n, nx, w.cur_thr);
+
+        // Buffers: A (nx rows), A_deq (pre-converted, 64B-aligned),
+        // tmp_tiles (one conversion tile per worker), C scratch,
+        // per-B activation buffers.
+        std::vector<uint8_t> A((size_t)nx * rowA + 64);
+        xs_seed((uint64_t)(t + 1) * 100003ull + 77);
+        xs_fill(A.data(), A.size());
+        uint8_t * A_deq = xover_aligned_alloc((size_t)nx * rowDeq + 64);
+        std::vector<uint8_t *> tmp_tiles;
+        for (int ti = 0; ti < T; ++ti)
+            tmp_tiles.push_back(xover_aligned_alloc((size_t)32 * rowDeq + 64));
+        std::vector<float> C((size_t)nx * max_ny + 16, -1.f);
+        std::map<int, std::vector<uint8_t>> bbufs;
+        std::map<int, size_t> bstride;
+        auto getB = [&](int btype) -> const uint8_t * {
+            std::map<int, std::vector<uint8_t>>::iterator it = bbufs.find(btype);
+            if (it != bbufs.end()) return it->second.data();
+            size_t rb = ggml_row_size((enum ggml_type)btype, n);
+            if (!rb) return nullptr;
+            std::vector<uint8_t> B((size_t)max_ny * rb + 64, 0);
+            fill_B_valid(btype, B.data(), rb, max_ny, n,
+                         (uint64_t)(t + 1) * 100003ull + (uint64_t)btype * 131 + 7);
+            bbufs[btype] = std::move(B);
+            bstride[btype] = rb;
+            return bbufs[btype].data();
+        };
+
+        iqk_set_r16_path(w.r16);
+        bool conv_ok = A_deq && iqk_convert_repack_for_test((int)t, n, A.data(), rowA, A_deq, 0, nx);
+        iqk_set_direct_repacked(false);
+
+        // Validation pass: one probe call per (path, Ny); the first B
+        // candidate whose prepare() succeeds wins, per path and Ny.
+        auto probe_mul = [&](int ta, const uint8_t * A_, size_t ra, int nxcall, int ny) -> int {
+            for (size_t bi = 0; bi < sizeof(kXoverBTypes) / sizeof(kXoverBTypes[0]); ++bi) {
+                int bt = kXoverBTypes[bi];
+                int64_t bbs = ggml_blck_size((enum ggml_type)bt);
+                if (!bbs || n % bbs != 0) continue;
+                const uint8_t * B = getB(bt);
+                if (!B) continue;
+                if (iqk_mul_mat(nxcall, ny, n, ta, A_, (long)ra, bt, B, (long)bstride[bt],
+                                C.data(), nxcall, 0, 1)) return bt;
+            }
+            return -1;
+        };
+        for (size_t yi = 0; yi < nys.size(); ++yi) {
+            int ny = nys[yi];
+            // direct
+            if (w.first_variant) {
+                if (w.via_flag) {
+                    iqk_set_direct_repacked(true);
+                    w.b_dir[yi] = probe_mul((int)t, A.data(), rowA, w.nx_dir, ny);
+                    iqk_set_direct_repacked(false);
+                } else if (w.nx_dir > 0) {
+                    w.b_dir[yi] = probe_mul((int)t, A.data(), rowA, w.nx_dir, ny);
+                } else if (w.cur_thr > 0 && ny < w.cur_thr) {
+                    w.b_dir[yi] = probe_mul((int)t, A.data(), rowA, nx, ny);
+                }
+            }
+            // converted kernel (deq is terminal: never re-converts)
+            if (conv_ok) {
+                w.b_conv[yi] = probe_mul(w.deq, A_deq, rowDeq, nx, ny);
+                w.ok_conv[yi] = w.b_conv[yi] >= 0;
+            }
+            // Production dispatch: try the converted path's B first (the
+            // B a converting call wants), then the direct B, then every
+            // candidate. Production supplies one B model-wide, so "first
+            // combo that prepares" is the honest prod semantics here.
+            {
+                int cands[8]; int nc = 0;
+                int seed_b[2] = { w.b_conv[yi], w.b_dir[yi] };
+                for (int s = 0; s < 2; ++s) {
+                    if (seed_b[s] < 0) continue;
+                    bool dup = false;
+                    for (int k = 0; k < nc; ++k) if (cands[k] == seed_b[s]) dup = true;
+                    if (!dup) cands[nc++] = seed_b[s];
+                }
+                for (size_t bi = 0; bi < sizeof(kXoverBTypes) / sizeof(kXoverBTypes[0]); ++bi) {
+                    bool dup = false;
+                    for (int k = 0; k < nc; ++k) if (cands[k] == kXoverBTypes[bi]) dup = true;
+                    if (!dup) cands[nc++] = kXoverBTypes[bi];
+                }
+                for (int ci = 0; ci < nc && !w.ok_prod[yi]; ++ci) {
+                    int bp = cands[ci];
+                    int64_t bbs = ggml_blck_size((enum ggml_type)bp);
+                    if (!bbs || n % bbs != 0) continue;
+                    const uint8_t * B = getB(bp);
+                    if (B && iqk_mul_mat(nx, ny, n, (int)t, A.data(), (long)rowA, bp, B,
+                                         (long)bstride[bp], C.data(), nx, 0, 1)) {
+                        w.b_prod[yi] = bp;
+                        w.ok_prod[yi] = 1;
+                    }
+                }
+            }
+        }
+
+        const char * suffix = w.multi ? (w.r16 ? "-r16" : "-r8") : "";
+        std::vector<double> ms_dir(nys.size(), 0), ms_kern(nys.size(), 0),
+                            ms_conv(nys.size(), 0), ms_prod(nys.size(), 0);
+        int bdir_any = -1, bconv_any = -1;
+
+        for (size_t yi = 0; yi < nys.size(); ++yi) {
+            int ny = nys[yi];
+            // ---- direct (first variant only; identical across variants) ----
+            if (w.first_variant) {
+                if (w.b_dir[yi] >= 0) {
+                    const int bt = w.b_dir[yi], nxc = w.nx_dir > 0 ? w.nx_dir : nx;
+                    if (bdir_any < 0) bdir_any = bt;
+                    const uint8_t * B = getB(bt);
+                    const size_t rb = bstride[bt];
+                    auto fn = [&]() {
+                        if (w.via_flag) iqk_set_direct_repacked(true);
+                        run_mt(T, lock_cores, amask, have_mask, [&](int ith, int nth) {
+                            iqk_mul_mat(nxc, ny, n, (int)t, A.data(), (long)rowA, bt, B, (long)rb,
+                                        C.data(), nxc, ith, nth);
+                        });
+                        if (w.via_flag) iqk_set_direct_repacked(false);
+                    };
+                    int reps = 0;
+                    Result r; r.op = "xover"; r.quant = w.name; r.path = "direct";
+                    r.n = n; r.nrc_x = nxc; r.nrc_y = ny;
+                    r.btype = ggml_type_name((enum ggml_type)bt);
+                    r.note = "deq=" + deq_name + " cur=" + std::to_string(w.cur_thr) +
+                             " via=" + (w.via_flag ? "flag" : (w.nx_dir > 0 ? "nx-trick" : "ny<thr")) + thr_note;
+                    r.ms = xover_timed_ms(opt, fn, runs, reps); r.reps = reps;
+                    ms_dir[yi] = r.ms;
+                    emit(r, 2.0 * ny, (long long)n * nxc, rows_out); ++n_stages;
+                } else {
+                    printf("  [SKIP] [%d/%d] xover %-14s direct          n=%-5d x=%-5d y=%-3d (no B combo / no forced-direct)\n",
+                           ++g_plan_done, g_plan_total, w.name.c_str(), n, nx, ny);
+                    ++n_skip;
+                }
+            }
+            // ---- converted kernel only ----
+            {
+                char pbuf[32]; snprintf(pbuf, sizeof(pbuf), "convkernel%s", suffix);
+                if (w.ok_conv[yi]) {
+                    const int bt = w.b_conv[yi];
+                    if (bconv_any < 0) bconv_any = bt;
+                    const uint8_t * B = getB(bt);
+                    const size_t rb = bstride[bt];
+                    auto fn = [&]() {
+                        run_mt(T, lock_cores, amask, have_mask, [&](int ith, int nth) {
+                            iqk_mul_mat(nx, ny, n, w.deq, A_deq, (long)rowDeq, bt, B, (long)rb,
+                                        C.data(), nx, ith, nth);
+                        });
+                    };
+                    int reps = 0;
+                    Result r; r.op = "xover"; r.quant = w.name; r.path = pbuf;
+                    r.n = n; r.nrc_x = nx; r.nrc_y = ny;
+                    r.btype = ggml_type_name((enum ggml_type)bt);
+                    r.note = "deq=" + deq_name + " cur=" + std::to_string(w.cur_thr) + thr_note;
+                    r.ms = xover_timed_ms(opt, fn, runs, reps); r.reps = reps;
+                    ms_kern[yi] = r.ms;
+                    emit(r, 2.0 * ny, (long long)n * nx, rows_out); ++n_stages;
+                } else {
+                    printf("  [SKIP] [%d/%d] xover %-14s %-16s n=%-5d x=%-5d y=%-3d (no B combo for converted kernel)\n",
+                           ++g_plan_done, g_plan_total, w.name.c_str(), pbuf, n, nx, ny);
+                    ++n_skip;
+                }
+            }
+            // ---- tiled convert + mul (production tile shape) ----
+            {
+                char pbuf[32]; snprintf(pbuf, sizeof(pbuf), "convert%s", suffix);
+                if (w.ok_conv[yi]) {
+                    const int bt = w.b_conv[yi];
+                    const uint8_t * B = getB(bt);
+                    const size_t rb = bstride[bt];
+                    auto fn = [&]() {
+                        // Partition the 32-row tiles across workers (one
+                        // aligned tile buffer per worker); each worker
+                        // converts its tile then immediately muls it hot,
+                        // mirroring production per-thread x-slices.
+                        run_mt(T, lock_cores, amask, have_mask, [&](int ith, int nth) {
+                            uint8_t * tile = tmp_tiles[(size_t)ith];
+                            const int units = nx / 32;
+                            const int u0 = units * ith / nth;
+                            const int u1 = units * (ith + 1) / nth;
+                            for (int u = u0; u < u1; ++u) {
+                                const int ix = u * 32;
+                                iqk_convert_repack_for_test((int)t, n, A.data() + (size_t)ix * rowA, rowA,
+                                                            tile, 0, 32);
+                                iqk_mul_mat(32, ny, n, w.deq, tile, (long)rowDeq, bt, B, (long)rb,
+                                            C.data() + ix, nx, 0, 1);
+                            }
+                        });
+                    };
+                    int reps = 0;
+                    Result r; r.op = "xover"; r.quant = w.name; r.path = pbuf;
+                    r.n = n; r.nrc_x = nx; r.nrc_y = ny;
+                    r.btype = ggml_type_name((enum ggml_type)bt);
+                    r.note = "deq=" + deq_name + " cur=" + std::to_string(w.cur_thr) + thr_note;
+                    r.ms = xover_timed_ms(opt, fn, runs, reps); r.reps = reps;
+                    ms_conv[yi] = r.ms;
+                    emit(r, 2.0 * ny, (long long)n * nx, rows_out); ++n_stages;
+                } else {
+                    printf("  [SKIP] [%d/%d] xover %-14s %-16s n=%-5d x=%-5d y=%-3d (converted kernel n/a)\n",
+                           ++g_plan_done, g_plan_total, w.name.c_str(), pbuf, n, nx, ny);
+                    ++n_skip;
+                }
+            }
+            // ---- production dispatch ----
+            {
+                char pbuf[32]; snprintf(pbuf, sizeof(pbuf), "prod%s", suffix);
+                if (w.ok_prod[yi]) {
+                    const int bt = w.b_prod[yi];
+                    const uint8_t * B = getB(bt);
+                    const size_t rb = bstride[bt];
+                    auto fn = [&]() {
+                        run_mt(T, lock_cores, amask, have_mask, [&](int ith, int nth) {
+                            iqk_mul_mat(nx, ny, n, (int)t, A.data(), (long)rowA, bt, B, (long)rb,
+                                        C.data(), nx, ith, nth);
+                        });
+                    };
+                    int reps = 0;
+                    Result r; r.op = "xover"; r.quant = w.name; r.path = pbuf;
+                    r.n = n; r.nrc_x = nx; r.nrc_y = ny;
+                    r.btype = ggml_type_name((enum ggml_type)bt);
+                    r.note = "deq=" + deq_name + " cur=" + std::to_string(w.cur_thr) + thr_note;
+                    r.ms = xover_timed_ms(opt, fn, runs, reps); r.reps = reps;
+                    ms_prod[yi] = r.ms;
+                    emit(r, 2.0 * ny, (long long)n * nx, rows_out); ++n_stages;
+                } else {
+                    printf("  [SKIP] [%d/%d] xover %-14s %-16s n=%-5d x=%-5d y=%-3d (no B combo for production)\n",
+                           ++g_plan_done, g_plan_total, w.name.c_str(), pbuf, n, nx, ny);
+                    ++n_skip;
+                }
+            }
+        }
+
+        // Per-type verdict: measured crossovers vs the current flip point,
+        // plus production regret at/after the flip when it is significant.
+        // Direct rows live on the first variant; borrow them for later ones
+        // (same n/Nx by construction: both variants share nx0 geometry).
+        if (w.first_variant) {
+            w.ms_dir_store = ms_dir;
+            w.bdir_any_store = bdir_any;
+        } else {
+            for (size_t k = 0; k < works.size(); ++k) {
+                if (works[k].t == t && works[k].first_variant &&
+                    works[k].n == n && works[k].ms_dir_store.size() == nys.size()) {
+                    ms_dir = works[k].ms_dir_store;
+                    if (works[k].bdir_any_store >= 0) bdir_any = works[k].bdir_any_store;
+                    break;
+                }
+            }
+        }
+        int x_kern = xover_at(ms_dir, ms_kern, nys);
+        int x_conv = xover_at(ms_dir, ms_conv, nys);
+        char sk[16], st[16];
+        if (x_kern > 0) snprintf(sk, sizeof(sk), "%d", x_kern); else snprintf(sk, sizeof(sk), "none");
+        if (x_conv > 0) snprintf(st, sizeof(st), "%d", x_conv); else snprintf(st, sizeof(st), "none");
+        const char * bd = bdir_any >= 0 ? ggml_type_name((enum ggml_type)bdir_any) : "-";
+        const char * bc = bconv_any >= 0 ? ggml_type_name((enum ggml_type)bconv_any) : "-";
+        printf("  [XOVER] %-14s deq=%-12s cur=%-4d kernel=%-6s total=%-6s nx=%d n=%d bdir=%s bconv=%s%s\n",
+               w.name.c_str(), deq_name.c_str(), w.cur_thr, sk, st, nx, n, bd, bc,
+               w.multi ? (w.r16 ? " [r16p]" : " [r8]") : "");
+        if (w.cur_thr > 0) {
+            for (size_t yi = 0; yi < nys.size(); ++yi) {
+                if (nys[yi] < w.cur_thr) continue;
+                if (ms_prod[yi] > 0 && ms_dir[yi] > 0 && ms_conv[yi] > 0) {
+                    double best = ms_dir[yi] < ms_conv[yi] ? ms_dir[yi] : ms_conv[yi];
+                    if (best > 0 && ms_prod[yi] > best * 1.02)
+                        printf("  [XOVER-REGRET] %-14s Ny=%d prod=%.4g ms vs best=%.4g (+%.1f%%)\n",
+                               w.name.c_str(), nys[yi], ms_prod[yi], best,
+                               100.0 * (ms_prod[yi] - best) / best);
+                    break;
+                }
+            }
+        }
+
+        iqk_set_r16_path(false);
+        iqk_set_direct_repacked(false);
+        xover_aligned_free(A_deq);
+        for (size_t ti = 0; ti < tmp_tiles.size(); ++ti) xover_aligned_free(tmp_tiles[ti]);
+    }
+
+    iqk_set_r16_path(false);
+    iqk_set_direct_repacked(false);
+    printf("=== xover done: %d stages, %d skips (plan %d/%d) ===\n",
+           n_stages, n_skip, g_plan_done, g_plan_total);
+    return 0;
+#endif
 }
 
 // ---- editable flat-file DB ----

@@ -5358,6 +5358,12 @@ static void usage(const char * prog) {
     printf("  --bench-target-ms N  Adaptive window per stage in ms (default 100)\n");
     printf("  --bench-warmup-ms N  Per-stage warmup floor in ms (default 50)\n");
     printf("  --bench-no-spin  Skip the ~1s global warmup burst\n");
+    printf("  --bench-xover  Convert-vs-direct crossover sweep (flagships first; honors --bench-threads/--bench-t8421)\n");
+    printf("  --bench-xover-ny LIST  Ny (tokens/matmul) values, default 1,2,..128-shaped list\n");
+    printf("  --bench-xover-nx N  Weight rows Nx base (default 512, rounded per type)\n");
+    printf("  --bench-xover-runs N  Timed runs per row, median taken (default 3)\n");
+    printf("  --bench-xover-target-ms N  Adaptive window per timed run (default 25)\n");
+    printf("  --bench-xover-warmup-ms N  Per-run warmup floor (default 15)\n");
     printf("  --bench-threads N  Threads for mul/moe/fused entries (default 1)\n");
     printf("  --bench-pin N   Pin bench thread to CPU N (hybrid P+E stability)\n");
     printf("  --bench-db PATH Bench DB file (default: iqk_bench.db, CWD-relative)\n");
@@ -5421,6 +5427,12 @@ int main(int argc, char ** argv) {
     bool bench_no_spin = false;
     int bench_pin = -1;
     std::string bench_pp_exe, bench_pp_labels;
+    bool bench_xover = false;
+    std::vector<int> xover_ny;
+    int xover_nx = 512;
+    int xover_runs = 3;
+    double xover_target_ms = 25.0;
+    double xover_warmup_ms = 15.0;
     std::string bench_db = "iqk_bench.db";
     std::string bench_save, bench_delta_a, bench_delta_b, bench_csv, bench_csv_label;
     // IQ4_XS_R8 is a fixed 1088-byte / 8-row block (n=2048 only); larger n is
@@ -5451,6 +5463,12 @@ int main(int argc, char ** argv) {
         if (arg == "--bench-target-ms" && i+1 < argc) { bench_target_ms = atof(argv[++i]); continue; }
         if (arg == "--bench-warmup-ms" && i+1 < argc) { bench_warmup_ms = atof(argv[++i]); continue; }
         if (arg == "--bench-no-spin") { bench_no_spin = true; continue; }
+        if (arg == "--bench-xover") { bench_xover = true; continue; }
+        if (arg == "--bench-xover-ny" && i+1 < argc) { xover_ny = parse_csv_ints(argv[++i]); continue; }
+        if (arg == "--bench-xover-nx" && i+1 < argc) { xover_nx = atoi(argv[++i]); continue; }
+        if (arg == "--bench-xover-runs" && i+1 < argc) { xover_runs = atoi(argv[++i]); continue; }
+        if (arg == "--bench-xover-target-ms" && i+1 < argc) { xover_target_ms = atof(argv[++i]); continue; }
+        if (arg == "--bench-xover-warmup-ms" && i+1 < argc) { xover_warmup_ms = atof(argv[++i]); continue; }
         if (arg == "--bench-pin" && i+1 < argc) { bench_pin = atoi(argv[++i]); continue; }
         if (arg == "--bench-pingpong" && i+1 < argc) { bench_pp_exe = argv[++i]; continue; }
         if (arg == "--bench-pingpong-labels" && i+1 < argc) { bench_pp_labels = argv[++i]; continue; }
@@ -5476,7 +5494,7 @@ int main(int argc, char ** argv) {
     // collide across thread counts (ms for t8 vs t1 must not share a row).
     std::vector<int> sweep = bench_t8421 ? std::vector<int>{8, 4, 2, 1}
                                          : (bench_threads.empty() ? std::vector<int>{1} : bench_threads);
-    if (bench_mode || !bench_save.empty() || !bench_filter.empty() || bench_reps > 0 || bench_pin >= 0 || sweep.size() > 1 || !bench_pcores.empty() || !bench_pp_exe.empty()) {
+    if (bench_mode || bench_xover || !bench_save.empty() || !bench_filter.empty() || bench_reps > 0 || bench_pin >= 0 || sweep.size() > 1 || !bench_pcores.empty() || !bench_pp_exe.empty()) {
         std::string tstr;
         for (size_t k = 0; k < sweep.size(); ++k) { if (k) tstr += ","; tstr += std::to_string(sweep[k]); }
         printf("Bench: mode=%d reps=%d threads={%s} pin=%d target=%.4gms warmup=%.4gms spin=%d db=%s save=%s delta=%s/%s csv=%s/%s filters=%d\n",
@@ -5499,6 +5517,46 @@ int main(int argc, char ** argv) {
     // commit/compile-path comparison). DB ops work standalone (no bench run).
     // --bench-save without --bench implies a bench run (else the label would
     // be silently lost).
+    // Crossover sweep runs standalone, honoring the same thread sweep as
+    // the regular bench (crossover is a per-thread-count quantity;
+    // multi-sweeps save per-T labels). Rows land in the same DB with
+    // op=xover when --bench-save is given.
+    if (bench_xover) {
+        bench::Options o;
+        o.filters = bench_filter; o.fixed_reps = bench_reps;
+        o.target_ms = bench_target_ms; o.warmup_ms = bench_warmup_ms; o.no_spin = bench_no_spin;
+        o.pin_cpu = bench_pin; o.pcores = bench_pcores;
+        o.xover_ny = xover_ny; o.xover_nx = xover_nx; o.xover_runs = xover_runs;
+        o.xover_target_ms = xover_target_ms; o.xover_warmup_ms = xover_warmup_ms;
+        o.db_path = bench_db; o.save_label = bench_save;
+        int rc = 0;
+        for (size_t si = 0; si < sweep.size() && rc == 0; ++si) {
+            int T = sweep[si] < 1 ? 1 : sweep[si];
+            o.threads = T;
+            // Mask = first T entries of the user-supplied P-core topology
+            // (never hardcoded: hybrid layouts vary box to box).
+            o.use_mask = false;
+            if (!bench_pcores.empty()) {
+                uint64_t bits = 0; int ntake = 0;
+                for (int c : bench_pcores) {
+                    if (ntake >= T) break;
+                    if (c < 0 || c >= 64) continue;
+                    bits |= (uint64_t)1 << c;
+                    ++ntake;
+                }
+                if (ntake > 0) { o.pin_mask = bits; o.use_mask = true; }
+                if (ntake < T) printf("  [WARN] --bench-pcores supplies %d cpus for threads=%d; using %d\n",
+                                      (int)bench_pcores.size(), T, ntake);
+            }
+            std::string lbl = bench_save.empty() ? "" : (sweep.size() > 1 ? bench_save + "-t" + std::to_string(T) : bench_save);
+            std::vector<bench::Result> rows;
+            rc = bench::run_xover(o, rows);
+            if (rc == 0 && !lbl.empty()) rc = bench::db_append(bench_db, lbl, rows);
+        }
+        if (rc == 0 && !bench_delta_a.empty()) rc = bench::print_delta(bench_db, bench_delta_a, bench_delta_b);
+        if (rc == 0 && !bench_csv.empty()) rc = bench::export_csv(bench_db, bench_csv, bench_csv_label);
+        return rc;
+    }
     // Dual-branch pingpong runs instead of a single bench (fixed families,
     // alternating self/child with cooldowns). Scalar threads only: combine
     // with --bench-t8421 by running it separately per branch.

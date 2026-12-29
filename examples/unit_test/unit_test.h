@@ -51,6 +51,15 @@ struct Options {
     double target_ms = 100.0;         // --bench-target-ms: adaptive window per stage
     double warmup_ms = 50.0;          // --bench-warmup-ms: per-stage warmup floor
     bool no_spin = false;             // --bench-no-spin: skip the ~1s global warmup burst
+    // Crossover sweep (--bench-xover): per quant type, direct vs converted
+    // cost across tokens-per-matmul Ny, to re-derive the is_dequant_better
+    // thresholds (upstream ik_llama.cpp#3388). Honors the thread sweep
+    // (--bench-threads/--bench-t8421); crossover is per thread count.
+    std::vector<int> xover_ny;        // empty = default 1..128-shaped list
+    int xover_nx = 512;               // weight rows Nx (rounded up to /32)
+    int xover_runs = 3;               // median-of-N timed runs per row
+    double xover_target_ms = 25.0;    // adaptive window per run
+    double xover_warmup_ms = 15.0;    // per-run warmup floor
     std::string db_path = "iqk_bench.db";
     std::string save_label;           // --bench-save LABEL: append run to DB
 };
@@ -71,6 +80,13 @@ struct Result {
 // [i/N] progress (see bench plan line), returns collected rows; the caller
 // appends to the DB when save_label is set.
 int run(const Options & opt, std::vector<Result> & rows_out);
+
+// Convert-vs-direct crossover sweep (--bench-xover): flagship quants first,
+// then the full registry. For every type with a conversion target, sweeps
+// Ny at fixed (n, Nx) timing direct / conv-kernel / convert+mul (tiled) /
+// production rows, then prints the measured crossover vs the current
+// iqk_dequant_type flip point. Rows reuse the DB (op=xover).
+int run_xover(const Options & opt, std::vector<Result> & rows_out);
 
 // Dual-branch pingpong: each validated family runs here (self, in-process)
 // then in the other branch (child process = exe path argument, never a

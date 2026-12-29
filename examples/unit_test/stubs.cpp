@@ -140,6 +140,11 @@ struct QTraitsInit {
         stub_traits[GGML_TYPE_Q8_K]          = { 2*sizeof(float) + QK_K + (QK_K/16)*sizeof(int16_t), QK_K, 0, "q8_K" };
         stub_traits[GGML_TYPE_Q8_K_R8]       = { sizeof(block_q8_k_r8)/8, QK_K, 0, "q8_k_r8" };
         stub_traits[GGML_TYPE_Q8_K_R16]      = { sizeof(block_q8_k_r16)/16, QK_K, 0, "q8_k_r16" };
+        // Conversion targets of the legacy/NT dispatch (is_dequant_better):
+        // without these ggml_row_size(deq) is 0 and any convert sweep cannot
+        // size its buffers. Mirrors ggml.c traits exactly.
+        stub_traits[GGML_TYPE_Q8_0_R16]      = { sizeof(block_q8_0_r16)/16, QK8_0, 0, "q8_0_r16" };
+        stub_traits[GGML_TYPE_Q8_K128_R16]   = { sizeof(block_q8_k128_r16)/16, 128, 0, "q8_k128_r16" };
         stub_traits[GGML_TYPE_Q2_K]          = { sizeof(block_q2_K),  QK_K,     0, "q2_K" };
         stub_traits[GGML_TYPE_Q2_K_R4]       = { sizeof(block_q2_K),  QK_K,     0, "q2_k_r4" };
         stub_traits[GGML_TYPE_Q3_K]          = { sizeof(block_q3_K),  QK_K,     0, "q3_K" };
