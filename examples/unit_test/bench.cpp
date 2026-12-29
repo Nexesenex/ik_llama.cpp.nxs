@@ -225,6 +225,130 @@ static void apply_mask(uint64_t bits, bool valid, bool quiet = false) {
 #endif
 }
 
+// Hybrid topology auto-detection for --bench-pin-pcore/--bench-pin-ecore.
+// Windows: mirrors the fork's P/E affinity selection (common.cpp
+// cpu_detect_cores_win / cpu_get_math_cpus / cpu_get_efficiency_cpus,
+// e6a48d3): flat order from GetLogicalProcessorInformationEx, highest
+// EfficiencyClass = P, primaries (one thread per physical core) before
+// SMT siblings, GGML_HYBRID=0 opt-out, group-0 process-affinity filter.
+// The standalone bench cannot link common.cpp, so the selection is
+// mirrored here; it returns group-0 affinity-mask bits (bench pinning is
+// single-mask SetThreadAffinityMask) instead of common's flat ids.
+// group>0 LPs are skipped with a warning. One topology line per call.
+#ifdef _WIN32
+struct BenchFlatCpu { WORD group; int bit; int core; BYTE eff; };
+static std::vector<BenchFlatCpu> bench_flat_cpus() {
+    std::vector<BenchFlatCpu> cpus;
+    DWORD len = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return cpus;
+    }
+    if (!len) return cpus;
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX * buf =
+        (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)malloc(len);
+    if (!buf) return cpus;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, buf, &len)) { free(buf); return cpus; }
+    int core = 0;
+    const char * ptr = (const char *)buf;
+    const char * end = (const char *)buf + len;
+    while (ptr < end) {
+        const auto * info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(ptr);
+        if (!info->Size) break;
+        if (info->Relationship == RelationProcessorCore) {
+            for (WORD g = 0; g < info->Processor.GroupCount; ++g) {
+                const KAFFINITY mask = (KAFFINITY)info->Processor.GroupMask[g].Mask;
+                const WORD grp = info->Processor.GroupMask[g].Group;
+                for (int bit = 0; bit < (int)(sizeof(KAFFINITY) * 8); ++bit) {
+                    if (!(mask & ((KAFFINITY)1 << bit))) continue;
+                    if ((int)cpus.size() >= 64) { free(buf); return cpus; } // single-mask pinning cap
+                    // Older mingw-w64 headers lack the EfficiencyClass member
+                    // (byte sits at offset 1); read it by offset there.
+#if defined(__MINGW32__)
+                    const BYTE eff = ((const BYTE *)&info->Processor)[1];
+#else
+                    const BYTE eff = info->Processor.EfficiencyClass;
+#endif
+                    BenchFlatCpu c; c.group = grp; c.bit = bit; c.core = core; c.eff = eff;
+                    cpus.push_back(c);
+                }
+            }
+            ++core;
+        }
+        ptr += info->Size;
+    }
+    free(buf);
+    return cpus;
+}
+#endif
+
+static std::vector<int> bench_detect_kind_cores(int kind) {
+    std::vector<int> out;
+#ifndef _WIN32
+    printf("  [WARN] --bench-pin-%s: P/E auto-detection is Windows-only here; continuing unpinned\n",
+           kind == 1 ? "pcore" : "ecore");
+    return out;
+#else
+    const char * hyb = std::getenv("GGML_HYBRID");
+    if (hyb && hyb[0] == '0') {
+        printf("  [WARN] --bench-pin-%s: disabled by GGML_HYBRID=0 (fork affinity opt-out)\n",
+               kind == 1 ? "pcore" : "ecore");
+        return out;
+    }
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    const bool have_proc_mask =
+        GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0;
+    std::vector<BenchFlatCpu> flat = bench_flat_cpus();
+    if (flat.empty()) {
+        printf("  [WARN] --bench-pin-%s: logical-processor enumeration failed; continuing unpinned\n",
+               kind == 1 ? "pcore" : "ecore");
+        return out;
+    }
+    BYTE max_eff = 0, min_eff = 255;
+    for (size_t i = 0; i < flat.size(); ++i) {
+        if (flat[i].eff > max_eff) max_eff = flat[i].eff;
+        if (flat[i].eff < min_eff) min_eff = flat[i].eff;
+    }
+    const bool hybrid = min_eff < max_eff;
+    const bool want_p = (kind == 1);
+    int p_log = 0, e_log = 0, skipped_groups = 0;
+    std::vector<int> p_cores, e_cores;
+    std::vector<int> primaries, siblings;
+    std::map<int, int> seen_per_core;
+    for (size_t i = 0; i < flat.size(); ++i) {
+        const BenchFlatCpu & c = flat[i];
+        if (c.group != 0) { ++skipped_groups; continue; }
+        if (have_proc_mask && !(proc_mask & ((DWORD_PTR)1 << c.bit))) continue; // start /affinity
+        const bool is_p = c.eff == max_eff;
+        const bool is_e = hybrid && !is_p;
+        if (is_p) { ++p_log; if (std::find(p_cores.begin(), p_cores.end(), c.core) == p_cores.end()) p_cores.push_back(c.core); }
+        if (is_e) { ++e_log; if (std::find(e_cores.begin(), e_cores.end(), c.core) == e_cores.end()) e_cores.push_back(c.core); }
+        const bool want = want_p ? is_p : is_e;
+        if (!want) continue;
+        int seen = seen_per_core[c.core]++;
+        if (seen == 0) primaries.push_back(c.bit);
+        else siblings.push_back(c.bit);
+    }
+    out = primaries;
+    out.insert(out.end(), siblings.begin(), siblings.end());
+    std::string list;
+    for (size_t i = 0; i < out.size() && i < 16; ++i) {
+        if (i) list += ",";
+        list += std::to_string(out[i]);
+    }
+    if (out.size() > 16) list += ",...";
+    printf("  [BENCH] topology: %d logical (%s), P=%dL/%dC E=%dL/%dC; pin-%s order: %s\n",
+           (int)flat.size(), hybrid ? "hybrid" : "uniform",
+           p_log, (int)p_cores.size(), e_log, (int)e_cores.size(),
+           want_p ? "pcore" : "ecore", list.empty() ? "(none)" : list.c_str());
+    if (skipped_groups)
+        printf("  [WARN] %d logical procs in groups>0 skipped (bench pinning is group-0 single-mask)\n", skipped_groups);
+    if (out.empty())
+        printf("  [WARN] --bench-pin-%s: no such cores on this topology; continuing unpinned\n",
+               want_p ? "pcore" : "ecore");
+    return out;
+#endif
+}
+
 static bool match_filter(const Options & o, const std::string & op, const std::string & q) {
     if (o.filters.empty()) return true;
     for (size_t i = 0; i < o.filters.size(); ++i) {
@@ -384,7 +508,8 @@ int run(const Options & opt, std::vector<Result> & rows_out) {
     if (T > 1) printf("note: convert/repack stay single-threaded (no entry split support).\n");
     // Core lock set, ordered: --bench-pcores list first (validated here, not
     // just at mask build: run_mt indexes it per thread), else the single
-    // --bench-pin cpu, else empty (unpinned). Thread t locks to list[t % n).
+    // --bench-pin cpu, else auto-detected --bench-pin-pcore/ecore list,
+    // else empty (unpinned). Thread t locks to list[t % n).
     std::vector<int> lock_cores;
     for (int c : opt.pcores) {
         if (c < 0 || c >= 64) { printf("  [WARN] lock core %d out of range, dropped\n", c); continue; }
@@ -393,6 +518,9 @@ int run(const Options & opt, std::vector<Result> & rows_out) {
     if (lock_cores.empty() && opt.pin_cpu >= 0) {
         if (opt.pin_cpu >= 64) printf("  [WARN] bench-pin %d out of range, continuing unpinned\n", opt.pin_cpu);
         else lock_cores.push_back(opt.pin_cpu);
+    }
+    if (lock_cores.empty() && opt.pin_kind != 0) {
+        lock_cores = bench_detect_kind_cores(opt.pin_kind);
     }
     // One affinity for the whole run: single pin becomes a one-bit mask so
     // both paths share apply_mask. Workers re-apply at thread entry.
@@ -803,7 +931,8 @@ int run_xover(const Options & opt, std::vector<Result> & rows_out) {
         printf("note: crossover is per thread count (split gates move with nth); rows carry t%d in the note, multi-sweeps save per-T labels.\n", T);
 
     // Core lock set, ordered (mirrors run()): --bench-pcores list first,
-    // else the single --bench-pin cpu, else unpinned. Thread t pins to
+    // else the single --bench-pin cpu, else auto-detected
+    // --bench-pin-pcore/ecore list, else unpinned. Thread t pins to
     // list[t % n) while cores are exclusive.
     std::vector<int> lock_cores;
     for (int c : opt.pcores) {
@@ -813,6 +942,9 @@ int run_xover(const Options & opt, std::vector<Result> & rows_out) {
     if (lock_cores.empty() && opt.pin_cpu >= 0) {
         if (opt.pin_cpu >= 64) printf("  [WARN] bench-pin %d out of range, continuing unpinned\n", opt.pin_cpu);
         else lock_cores.push_back(opt.pin_cpu);
+    }
+    if (lock_cores.empty() && opt.pin_kind != 0) {
+        lock_cores = bench_detect_kind_cores(opt.pin_kind);
     }
     uint64_t amask = 0; bool have_mask = false;
     if (T == 1 && !lock_cores.empty()) { amask = (uint64_t)1 << (unsigned)lock_cores[0]; have_mask = true; }
@@ -1585,6 +1717,10 @@ int run_pingpong(const Options & opt, const std::string & exe_b,
             for (size_t k = 0; k < oA.pcores.size(); ++k) { if (k) cmd += ","; cmd += std::to_string(oA.pcores[k]); }
         } else if (oA.pin_cpu >= 0) {
             cmd += " --bench-pin " + std::to_string(oA.pin_cpu);
+        } else if (oA.pin_kind == 1) {
+            cmd += " --bench-pin-pcore";
+        } else if (oA.pin_kind == 2) {
+            cmd += " --bench-pin-ecore";
         }
         cmd += " --bench-db \"" + opt.db_path + "\"";
         std::vector<std::string> bout;

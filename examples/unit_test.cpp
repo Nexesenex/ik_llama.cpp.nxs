@@ -5366,6 +5366,8 @@ static void usage(const char * prog) {
     printf("  --bench-xover-warmup-ms N  Per-run warmup floor (default 15)\n");
     printf("  --bench-threads N  Threads for mul/moe/fused entries (default 1)\n");
     printf("  --bench-pin N   Pin bench thread to CPU N (hybrid P+E stability)\n");
+    printf("  --bench-pin-pcore  Auto-pin to P-cores (primaries first; explicit --bench-pcores/--bench-pin win)\n");
+    printf("  --bench-pin-ecore  Auto-pin to E-cores (primaries first; explicit --bench-pcores/--bench-pin win)\n");
     printf("  --bench-db PATH Bench DB file (default: iqk_bench.db, CWD-relative)\n");
     printf("  --bench-save L  Append run to DB under label L (use <branch>-<hash>[-simd])\n");
     printf("  --bench-pingpong EXE  Alternate every family here vs branch EXE (no hardcoded names)\n");
@@ -5426,6 +5428,7 @@ int main(int argc, char ** argv) {
     double bench_warmup_ms = 50.0;
     bool bench_no_spin = false;
     int bench_pin = -1;
+    int bench_pin_kind = 0; // 1 = --bench-pin-pcore, 2 = --bench-pin-ecore
     std::string bench_pp_exe, bench_pp_labels;
     bool bench_xover = false;
     std::vector<int> xover_ny;
@@ -5470,6 +5473,8 @@ int main(int argc, char ** argv) {
         if (arg == "--bench-xover-target-ms" && i+1 < argc) { xover_target_ms = atof(argv[++i]); continue; }
         if (arg == "--bench-xover-warmup-ms" && i+1 < argc) { xover_warmup_ms = atof(argv[++i]); continue; }
         if (arg == "--bench-pin" && i+1 < argc) { bench_pin = atoi(argv[++i]); continue; }
+        if (arg == "--bench-pin-pcore") { bench_pin_kind = 1; continue; }
+        if (arg == "--bench-pin-ecore") { bench_pin_kind = 2; continue; }
         if (arg == "--bench-pingpong" && i+1 < argc) { bench_pp_exe = argv[++i]; continue; }
         if (arg == "--bench-pingpong-labels" && i+1 < argc) { bench_pp_labels = argv[++i]; continue; }
         if (arg == "--bench-db" && i+1 < argc) { bench_db = argv[++i]; continue; }
@@ -5525,7 +5530,7 @@ int main(int argc, char ** argv) {
         bench::Options o;
         o.filters = bench_filter; o.fixed_reps = bench_reps;
         o.target_ms = bench_target_ms; o.warmup_ms = bench_warmup_ms; o.no_spin = bench_no_spin;
-        o.pin_cpu = bench_pin; o.pcores = bench_pcores;
+        o.pin_cpu = bench_pin; o.pcores = bench_pcores; o.pin_kind = bench_pin_kind;
         o.xover_ny = xover_ny; o.xover_nx = xover_nx; o.xover_runs = xover_runs;
         o.xover_target_ms = xover_target_ms; o.xover_warmup_ms = xover_warmup_ms;
         o.db_path = bench_db; o.save_label = bench_save;
@@ -5577,7 +5582,7 @@ int main(int argc, char ** argv) {
         o.filters = bench_filter; o.fixed_reps = bench_reps;
         o.threads = sweep[0] < 1 ? 1 : sweep[0];
         o.target_ms = bench_target_ms; o.warmup_ms = bench_warmup_ms; o.no_spin = bench_no_spin;
-        o.pin_cpu = bench_pin; o.pcores = bench_pcores;
+        o.pin_cpu = bench_pin; o.pcores = bench_pcores; o.pin_kind = bench_pin_kind;
         o.db_path = bench_db;
         int rc = bench::run_pingpong(o, bench_pp_exe, lA, lB);
         if (rc == 0 && !bench_csv.empty()) rc = bench::export_csv(bench_db, bench_csv, bench_csv_label);
@@ -5587,7 +5592,7 @@ int main(int argc, char ** argv) {
         bench::Options o;
         o.filters = bench_filter; o.fixed_reps = bench_reps;
         o.target_ms = bench_target_ms; o.warmup_ms = bench_warmup_ms; o.no_spin = bench_no_spin;
-        o.pin_cpu = bench_pin; o.pcores = bench_pcores;
+        o.pin_cpu = bench_pin; o.pcores = bench_pcores; o.pin_kind = bench_pin_kind;
         o.db_path = bench_db; o.save_label = bench_save;
         int rc = 0;
         for (size_t si = 0; si < sweep.size() && rc == 0; ++si) {

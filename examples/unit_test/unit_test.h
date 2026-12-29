@@ -45,6 +45,7 @@ struct Options {
     int fixed_reps = 0;               // --bench-reps N: exact reps instead of adaptive
     int threads = 1;                  // --bench-threads N: threads for mul/moe/fused entries
     int pin_cpu = -1;                 // --bench-pin N: pin bench thread to CPU N; -1 = no pin
+    int pin_kind = 0;                 // --bench-pin-pcore (1) / --bench-pin-ecore (2): auto-detected hybrid core kind
     uint64_t pin_mask = 0;            // sweep-computed affinity mask (see --bench-pcores)
     bool use_mask = false;            // true: apply pin_mask instead of pin_cpu
     std::vector<int> pcores;          // --bench-pcores topology list (also rebuilt for pingpong children)
