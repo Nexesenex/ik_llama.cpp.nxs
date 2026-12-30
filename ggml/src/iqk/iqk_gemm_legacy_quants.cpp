@@ -3847,7 +3847,7 @@ void iqk_convert_nvfp4_ks_q80_rX(int n, const void * vx, size_t bx, void * vy, i
     }
 }
 
-template <typename Block, typename Dequantizer>
+template <typename Block, typename Dequantizer, int MinValue = 0>
 void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int nrc_x) {
     GGML_ASSERT(n%QK8_0 == 0);
     GGML_ASSERT(nrc_x%8 == 0);
@@ -3860,7 +3860,10 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
 
     uint32_t block[8];
     struct Empty {};
-    using Temp = std::conditional_t<std::is_same_v<Block, block_mxfp4>, float[8], Empty>;
+    // MinValue != 0: symmetric source whose unsigned dequantized values are
+    // offset by MinValue (w = d*(b - MinValue)); synthesize m = -MinValue*d.
+    // MinValue must be a power of two so m is exact in fp16 (d is fp16).
+    using Temp = std::conditional_t<std::is_same_v<Block, block_mxfp4> || MinValue != 0, float[8], Empty>;
     Temp tmp_d;
     //[[maybe_unused]] float tmp_d[8];
 
@@ -3872,6 +3875,8 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
             for (int k = 0; k < 8; ++k) {
                 if constexpr (std::is_same_v<Block, block_mxfp4>) {
                     tmp_d[k] = GGML_E8M0_TO_FP32_HALF(x8[k][i].e);
+                } else if constexpr (MinValue != 0) {
+                    tmp_d[k] = GGML_FP16_TO_FP32(x8[k][i].d);
                 } else {
                     y[i].d[k+0] = x8[k][i].d;
                     y[i].d[k+8] = x8[k][i].m;
@@ -3883,9 +3888,10 @@ void iqk_convert_qX_1_q8_1_r8(int n, const void * vx, size_t bx, void * vy, int 
                     qs[8*l + k + 32] = block[l + 4];
                 }
             }
-            if constexpr (std::is_same_v<Block, block_mxfp4>) {
+            if constexpr (std::is_same_v<Block, block_mxfp4> || MinValue != 0) {
+                const float minv = std::is_same_v<Block, block_mxfp4> ? -12.0f : float(-MinValue);
                 auto d = _mm256_loadu_ps(tmp_d);
-                auto m = _mm256_mul_ps(d, _mm256_set1_ps(-12.0f));
+                auto m = _mm256_mul_ps(d, _mm256_set1_ps(minv));
                 _mm_storeu_si128((__m128i *)y[i].d + 0, _mm256_cvtps_ph(d, _MM_FROUND_TO_NEAREST_INT));
                 _mm_storeu_si128((__m128i *)y[i].d + 1, _mm256_cvtps_ph(m, _MM_FROUND_TO_NEAREST_INT));
             }
@@ -4640,7 +4646,7 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q5_0_R4  : iqk_convert_q5_0_r4_q80_r16(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0_R4  : iqk_convert_q6_0_r4_q80_r16(n, vx, bx, vy, nrc_x); break;
 #else
-        case GGML_TYPE_Q4_0  : iqk_convert_qX_q80_r8<block_q4_0, Q4_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+        case GGML_TYPE_Q4_0  : iqk_convert_qX_1_q8_1_r8<block_q4_0, Q4_0_1_Dequantizer, 8>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q5_0  : iqk_convert_qX_q80_r8<block_q5_0, Q5_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, Q6_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, IQ4_NL_DequantizerS>(n, vx, bx, vy, nrc_x); break;
