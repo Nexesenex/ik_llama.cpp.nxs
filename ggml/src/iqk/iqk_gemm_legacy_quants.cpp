@@ -4649,7 +4649,12 @@ bool iqk_convert_legacy_quants_q8_r8(int type, int n, const void * vx, size_t bx
         case GGML_TYPE_Q4_0  : iqk_convert_qX_1_q8_1_r8<block_q4_0, Q4_0_1_Dequantizer, 8>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q5_0  : iqk_convert_qX_1_q8_1_r8<block_q5_0, Q5_1_Dequantizer<block_q5_0>, 16>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_Q6_0  : iqk_convert_qX_q80_r8<block_q6_0, Q6_0_Dequantizer>(n, vx, bx, vy, nrc_x); break;
+#if defined(HAVE_VNNI256)
+        // unsigned values reach 241: the pmaddubsw path saturates, dpbusd (int32) is exact
+        case GGML_TYPE_IQ4_NL: iqk_convert_qX_1_q8_1_r8<block_iq4_nl, IQ4_NL_DequantizerU, 128>(n, vx, bx, vy, nrc_x); break;
+#else
         case GGML_TYPE_IQ4_NL: iqk_convert_qX_q80_r8<block_iq4_nl, IQ4_NL_DequantizerS>(n, vx, bx, vy, nrc_x); break;
+#endif
         //case GGML_TYPE_MXFP4 : iqk_convert_qX_q80_r8<block_mxfp4, MXFP40_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_MXFP4  : iqk_convert_qX_1_q8_1_r8<block_mxfp4, MXFP4_Dequantizer>(n, vx, bx, vy, nrc_x); break;
         case GGML_TYPE_NVFP4_KS: iqk_convert_nvfp4_ks_q80_rX<8>(n, vx, bx, vy, nrc_x); break;
