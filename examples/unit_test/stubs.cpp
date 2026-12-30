@@ -274,7 +274,23 @@ size_t ggml_row_size(enum ggml_type t, int64_t ne) {
     }
     int64_t bs = ggml_blck_size(t);
     if (bs == 0) return 0;
-    assert(ne % bs == 0);
+    // Group-convention traits (single block spanning 4/8/16 rows) store
+    // blck = rows * base_blck; ne only needs to be a multiple of the base
+    // block size, not of the whole group (e.g. ggml_row_size(IQ4_XS_R8, 256)
+    // in the R16 diagnostic dump crashed on ne % 2048).
+    int64_t base_bs = bs;
+    switch (t) {
+        case GGML_TYPE_Q4_0_R8:   base_bs = QK4_0;   break;
+        case GGML_TYPE_Q5_0_R4:   base_bs = QK5_0;   break;
+        case GGML_TYPE_Q6_0_R4:   base_bs = QK6_0;   break;
+        case GGML_TYPE_Q8_0_R8:   base_bs = QK8_0;   break;
+        case GGML_TYPE_IQ4_NL_R4: base_bs = QK4_NL;  break;
+        case GGML_TYPE_MXFP4_R8:  base_bs = QK_MXFP4; break;
+        case GGML_TYPE_IQ4_XS_R8: base_bs = QK_K;    break;
+        case GGML_TYPE_IQ4_XS_R16: base_bs = QK_K;   break;
+        default: break;
+    }
+    assert(ne % base_bs == 0);
     return row_meta(t) + (size_t)(ggml_type_size(t) * ne / bs);
 }
 // Mirrors ggml.c: number of blocks per row (32 for KT-tail types).
