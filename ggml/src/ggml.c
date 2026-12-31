@@ -14038,6 +14038,24 @@ static void ggml_compute_forward_dup_f32(
     // parallelize by rows
     int n_packed = ggml_packed_rows(dst->type);
     GGML_ASSERT(dst->ne[1] % n_packed == 0);
+
+    ggml_from_float_t const from_float = type_traits[dst->type].from_float;
+    if (nb00 == sizeof(float) && ggml_is_contiguous(dst) && dst->type != GGML_TYPE_F32 && from_float != NULL &&
+        n_packed == 1 && ne00 % ggml_blck_size(dst->type) == 0) {
+        const size_t  rs = ggml_row_size(dst->type, ne00);
+        const int64_t nr = ggml_nrows(src0);
+        const int64_t dr = (nr + nth - 1)/nth;
+        const int64_t ir1 = MIN(dr*ith + dr, nr);
+        for (int64_t ir = dr*ith; ir < ir1; ++ir) {
+            const int64_t i03 = ir/(ne01*ne02);
+            const int64_t i02 = (ir - i03*ne01*ne02)/ne01;
+            const int64_t i01 = ir - i03*ne01*ne02 - i02*ne01;
+            from_float((const float *)((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03),
+                    (char *) dst->data + ir*rs, ne00);
+        }
+        return;
+    }
+
     const int nr = ne01;
     // number of rows per thread
     const int dr = n_packed*((nr/n_packed + nth - 1) / nth);
