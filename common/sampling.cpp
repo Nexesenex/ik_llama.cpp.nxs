@@ -660,6 +660,19 @@ static bool llama_sampling_greedy_from_logits(
     if (ctx_sampling->server_biases != nullptr) {
         return false; // server biases, added to the candidates
     }
+    if (params.eos_token_probability != 1.0f) {
+        return false; // EOS/EOG logit scaling changes the row in llama_sampling_prepare_impl()
+    }
+    if (params.antislop_coding != 0.0f) {
+        return false; // --antislop-coding reduces filler-phrase logits in llama_sampling_prepare_impl()
+    }
+    if ((params.no_space_after_quote || params.boost_space_after_quote > 0.0f) &&
+        ctx_sampling->quote_open && !ctx_sampling->starts_with_space.empty()) {
+        return false; // contextual quote rules mask/boost candidates in llama_sampling_prepare_impl()
+    }
+    if (params.break_endless_sentences > 0.0f && ctx_sampling->tokens_since_sentence_end > 3) {
+        return false; // break-endless-sentences bias changes the candidates in llama_sampling_prepare_impl()
+    }
     if (sampling_has_penalties(params) && sampling_penalty_window_size(ctx_sampling) >= n_vocab) {
         return false; // for a window that is not shorter than the vocabulary the candidates cost less than copies of its tokens
     }
